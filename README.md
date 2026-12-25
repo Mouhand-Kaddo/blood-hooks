@@ -2,7 +2,7 @@
 
 One [Blood](https://github.com/anomalyco/blood) binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **OpenCode** and **Pi**.
 
-It is a port of agent-hook, which is written in Rust. The same input should give the same decision, exit status and message, with `agent-hook` replaced by `blood-hooks`.
+It is a port of [agent-hook](https://github.com/Mouhand-Kaddo/agent-hook), which is written in Rust. The same input should give the same decision, exit status and message, with `agent-hook` replaced by `blood-hooks`.
 
 It needs Blood 0.0.23. Blood is a pre-alpha language and its compiler has known bugs, some of which can produce a wrong program without a warning. Run the tests and the parity check below on every build before you rely on it.
 
@@ -63,7 +63,7 @@ tools/bench.sh
 
 ## Install
 
-Copy `./blood-hooks` onto `PATH`. `blood-hooks --version` names the commit it was built from, with `-dirty` when tracked files had uncommitted changes. Then:
+Download the archive from the [latest release](https://github.com/Mouhand-Kaddo/blood-hooks/releases/latest) (Linux, x86-64 with AVX2, no other requirements) or build it yourself. Copy `blood-hooks` onto `PATH`. `blood-hooks --version` names the commit it was built from, with `-dirty` when tracked files had uncommitted changes. Then:
 
 - **Shared rules:** copy `configs/rules.json` to `~/.config/blood-hooks/rules.json` and list your project folders in `trusted_roots`.
 - **Claude Code:** merge `configs/claude-settings.json` into `~/.claude/settings.json`.
