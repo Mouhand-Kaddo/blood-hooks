@@ -73,6 +73,7 @@ test "an issue file is written as the Rust version writes it and reads back" {
   "commit": "abc1234",
   "created_at": 5,
   "closed_at": null,
+  "close_reason": null,
   "close_note": null
 }
 """

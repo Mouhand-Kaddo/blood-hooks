@@ -10,11 +10,30 @@ USAGE:
   EOF
   blood-hooks issue list [--all]     open issues from every repo (--all adds closed ones)
   blood-hooks issue show ID          one issue in full
-  blood-hooks issue close ID [NOTE]  mark an issue fixed or dismissed
+  blood-hooks issue close ID fixed|wontfix WHY
+                                    close an issue and say why
 """
 
 priv const FIELDS: [str; 4] = ["title", "happened", "reproduce", "cost"]
 priv const LAST_ID: u64 = 4_294_967_295
+
+@derive(Copy, Eq)
+priv enum CloseReason { Fixed, Wontfix }
+
+priv fn CloseReason.from_name(name: str) -> Option<CloseReason> {
+    match name {
+        "fixed" => .Some(.Fixed),
+        "wontfix" => .Some(.Wontfix),
+        _ => .None,
+    }
+}
+
+priv fn CloseReason.name(reason: CloseReason) -> str {
+    match reason {
+        .Fixed => "fixed",
+        .Wontfix => "wontfix",
+    }
+}
 
 priv struct Issue {
     id: u64,
@@ -24,6 +43,7 @@ priv struct Issue {
     commit: Option<str> = .None,
     created_at: u64,
     closed_at: Option<u64> = .None,
+    close_reason: Option<CloseReason> = .None,
     close_note: Option<str> = .None,
 }
 
@@ -54,7 +74,7 @@ priv fn perform(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Std
         "list" if count == 1 => list(false)?,
         "list" if count == 2 && args[1] == "--all" => list(true)?,
         "show" if count == 2 => show(args[1])?,
-        "close" if count >= 2 => close(args[1], blood_hooks.text.join(args[2..count].to_vec(), " "))?,
+        "close" if count >= 3 => close(args[1], args[2], blood_hooks.text.join(args[3..count].to_vec(), " "))?,
         "-h" | "--help" | "help" if count == 1 => USAGE.clone(),
         _ => fail Problem { message: USAGE.clone() },
     }
@@ -129,7 +149,7 @@ priv fn list(include_closed: bool) -> str needs { std.sys.Fs, std.sys.Env, std.s
 
 priv fn summary(issue: Issue, now: u64) -> str {
     let repo = blood_hooks.path.file_name(issue.repo).to_owned()
-    let state = if issue.closed_at.is_some() { " [closed]" } else { "" }
+    let state = if issue.closed_at.is_none() { "" } else if issue.close_reason is .Some(reason) { " [${reason.name()}]" } else { " [closed]" }
     blood_hooks.text.concat(["#${issue.id}", "  ", age(issue.created_at, now), "  ", repo, "  ", issue.title(), state])
 }
 
@@ -145,21 +165,27 @@ priv fn show(id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, blo
         shown.push(issue.report[i + 1])
     }
     if issue.closed_at is .Some(closed_at) {
+        let reason = if issue.close_reason is .Some(given) { " as ${given.name()}" } else { "" }
         let note = if issue.close_note is .Some(text) { ": $text" } else { "" }
-        shown.push(blood_hooks.text.concat(["\n\nClosed ", age(closed_at, now), " ago", note]))
+        shown.push(blood_hooks.text.concat(["\n\nClosed ", age(closed_at, now), " ago", reason, note]))
     }
     shown
 }
 
-priv fn close(id: str, note: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+priv fn close(id: str, reason_name: str, note: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+    let .Some(reason) = CloseReason.from_name(reason_name) else {
+        fail Problem { message: "'$reason_name' is not fixed or wontfix\n$USAGE" }
+    }
+    let why = std.text.trim(note)
+    if why.is_empty() { fail Problem { message: "say why it is ${reason.name()}\n$USAGE" } }
     let dir = store_dir()?
     let issue = load(dir, parse_id(id)?)?
     if issue.closed_at.is_some() { fail Problem { message: "#${issue.id} is already closed" } }
     issue.closed_at = .Some(now())
-    let reason = std.text.trim(note)
-    if !reason.is_empty() { issue.close_note = .Some(reason) }
+    issue.close_reason = .Some(reason)
+    issue.close_note = .Some(why)
     save(dir, issue_path(dir, issue.id), issue)?
-    "Closed #${issue.id}: ${issue.title()}"
+    "Closed #${issue.id} as ${reason.name()}: ${issue.title()}"
 }
 
 priv fn parse_id(id: str) -> u64 fails { Problem } {
@@ -219,7 +245,7 @@ priv fn load(dir: str, id: u64) -> Issue needs { std.sys.Fs, blood_hooks.host.Ow
     issue
 }
 
-priv const OTHER_KEYS: [str; 6] = ["id", "repo", "commit", "created_at", "closed_at", "close_note"]
+priv const OTHER_KEYS: [str; 7] = ["id", "repo", "commit", "created_at", "closed_at", "close_reason", "close_note"]
 
 priv fn parse_issue(text: str) -> Option<Issue> {
     let stored = blood_hooks.json.parse(text) ?? return .None
@@ -233,6 +259,7 @@ priv fn parse_issue(text: str) -> Option<Issue> {
         commit: optional_text(stored, "commit")?,
         created_at: stored.get("created_at")?.as_u64()?,
         closed_at: if is_absent(stored, "closed_at") { .None } else { .Some(stored.get("closed_at")?.as_u64()?) },
+        close_reason: if is_absent(stored, "close_reason") { .None } else { .Some(CloseReason.from_name(stored.text_at("close_reason")?)?) },
         close_note: optional_text(stored, "close_note")?,
     })
 }
@@ -263,6 +290,8 @@ priv fn format_issue(issue: Issue) -> str {
     stored.number(issue.created_at)
     stored.key("closed_at")
     if issue.closed_at is .Some(closed_at) { stored.number(closed_at) } else { stored.raw("null") }
+    stored.key("close_reason")
+    if issue.close_reason is .Some(reason) { stored.text(reason.name()) } else { stored.raw("null") }
     stored.key("close_note")
     stored.optional_text(issue.close_note)
     stored.end_object()

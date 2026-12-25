@@ -1,5 +1,8 @@
 namespace blood_hooks
 
+priv const VERSION: str = "0.1.0"
+/// `tools/build.sh` puts the commit here in the copy it builds.
+priv const COMMIT: str = "unknown"
 priv const BLOCKED: u8 = 2
 
 pub fn main() -> u8 {
@@ -21,6 +24,10 @@ priv struct BadUsage { priv message: str }
 priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner, blood_hooks.host.Children } {
     if args.len() == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         print_usage()
+        return 0
+    }
+    if args[0] == "-V" || args[0] == "--version" || args[0] == "version" {
+        try { std.sys.Stdio.write_out("blood-hooks $VERSION ($COMMIT)\n")? } catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
     let options = try { read_options(args)? } catch { BadUsage { message } => return refuse(message) }
@@ -92,5 +99,5 @@ priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("blood-hooks v0.1.0 — cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi)\n\nUSAGE:\nblood-hooks [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\nblood-hooks [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\nblood-hooks context-left\nblood-hooks issue add|list|show|close\nblood-hooks statusline\n")
+    std.sys.Stdio.eprintln("blood-hooks v$VERSION ($COMMIT) — cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi)\n\nUSAGE:\nblood-hooks [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\nblood-hooks [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\nblood-hooks context-left\nblood-hooks issue add|list|show|close\nblood-hooks statusline\nblood-hooks --version\n")
 }

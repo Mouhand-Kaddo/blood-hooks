@@ -57,5 +57,13 @@ if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
     export BLOOD_CC="$root/tools/cc-musl"
 fi
 
-"$blood" build --release --opt "$level" --strip-blame -o blood-hooks
+commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+[[ -z $(git status --porcelain --untracked-files=no 2>/dev/null) ]] || commit+=-dirty
+
+sources="$root/.toolchain/sources"
+rm -rf "$sources"
+mkdir -p "$sources"
+find . -name .toolchain -prune -o -name '*.blood' ! -name '*_tests.blood' -exec cp --parents -t "$sources" {} +
+sed -i "s/^\\(priv const COMMIT: str = \\)\"unknown\"/\\1\"$commit\"/" "$sources/main.blood"
+(cd "$sources" && "$blood" build --release --opt "$level" --strip-blame -o "$root/blood-hooks")
 echo "blood-hooks: $(wc -c <blood-hooks) bytes, -O$level"
