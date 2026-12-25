@@ -1,0 +1,7 @@
+namespace blood_hooks.self_match
+
+@derive(Eq, Show)
+pub enum Outcome { Unchanged, Rewritten { command: str }, Unrewritable { reason: str } }
+
+/// Rewrites `pkill -f` and `pgrep -f` patterns so they cannot match the shell running them.
+pub fn rewrite(command: str) -> Outcome { .Unchanged }

@@ -1,0 +1,36 @@
+namespace blood_hooks.host
+
+/// The user this process acts as, and who owns a file.
+pub service Owner {
+    fn effective_user() -> u32;
+    fn of_open_file(fd: std.os.Fd) -> Option<u32>;
+    fn of_path(path: str) -> Option<u32>;
+}
+
+pub layer Owner.Live: Owner {
+    fn effective_user() -> u32 { 0 }
+    fn of_open_file(fd: std.os.Fd) -> Option<u32> { .None }
+    fn of_path(path: str) -> Option<u32> { .None }
+}
+
+pub fn abbreviate_oid(head: str, max_len: u64) -> Option<str> { .None }
+
+pub struct GitState { pub root: str, pub head: str, pub index_mtime: u64 }
+
+/// Reads the repository around `start` from its files, without running git.
+pub fn inspect_git(start: str) -> GitState needs { std.sys.Fs } { GitState { root: start.clone(), head: "none", index_mtime: 0 } }
+
+pub fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs, Owner } { false }
+
+pub fn is_private_file(path: str) -> bool needs { std.sys.Fs, Owner } { false }
+
+pub fn write_private_file(dir: str, target: str, content: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Owner } { false }
+
+pub fn append_private_lines(path: str, lines: [str]) -> bool needs { std.sys.Fs, Owner } { false }
+
+pub fn cache_dir() -> str needs { std.sys.Env, Owner } { "" }
+
+@overflow(wrap)
+pub fn fnv1a_extend(hash: u64, bytes: [u8]) -> u64 { hash }
+
+pub fn fnv1a_hex(bytes: [u8]) -> str { "" }

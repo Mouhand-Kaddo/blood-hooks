@@ -1,0 +1,4 @@
+namespace blood_hooks.event
+
+/// Answers the agent in its own protocol and returns the exit status it expects.
+pub fn emit(event: Event, decision: Decision, ask_allows: bool) -> u8 needs { std.sys.Stdio } { 0 }

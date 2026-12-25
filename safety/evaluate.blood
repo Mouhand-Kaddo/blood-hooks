@@ -1,0 +1,6 @@
+namespace blood_hooks.safety
+
+pub fn evaluate(event: blood_hooks.event.Event, rules: Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } { .Allow }
+
+/// Why `path` is off limits, or `.None` when it may be used.
+pub fn protected_path_reason(path: str, cwd: Option<str>, rules: Rules) -> Option<str> needs { std.sys.Fs, std.sys.Env } { .None }

@@ -1,0 +1,32 @@
+namespace blood_hooks.event
+
+@derive(Copy, Eq, Show)
+pub enum Agent { Claude, Antigravity, Codex, OpenCode, Pi }
+
+@derive(Copy, Eq, Show)
+pub enum ToolKind { Shell, FileWrite, FileRead, Other }
+
+/// One tool call, in the same shape whichever agent sent it.
+pub struct Event {
+    pub agent: Agent,
+    pub event_name: str,
+    pub tool_name: str,
+    pub tool_kind: ToolKind,
+    pub command: Option<str>,
+    /// Every file the call touches; the first is the one the audit log names.
+    pub file_paths: Vec<str>,
+    pub content: Option<str>,
+    pub cwd: Option<str>,
+    pub session_id: Option<str>,
+    pub from_subagent: bool,
+    /// The tool input object as JSON text, `{}` when absent. A rewrite sends it back with a new command.
+    pub tool_input: str,
+}
+
+@derive(Eq, Show)
+pub enum Decision {
+    Allow,
+    Deny { reason: str },
+    Ask { reason: str },
+    Rewrite { command: str },
+}

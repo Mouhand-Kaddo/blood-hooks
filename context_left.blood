@@ -1,0 +1,5 @@
+namespace blood_hooks.context_left
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { 0 }
+
+pub fn transcript_path(payload: std.json.Doc) -> Option<str> needs { std.sys.Fs, std.sys.Env } { .None }

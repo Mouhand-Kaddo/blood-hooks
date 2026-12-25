@@ -1,0 +1,5 @@
+.blood/
+/blood-hooks
+/blood_hooks
+/.toolchain/
+__pycache__/

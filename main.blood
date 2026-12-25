@@ -1,0 +1,9 @@
+namespace blood_hooks
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, blood_hooks.host.Owner.Live } {
+        let rules = try { blood_hooks.safety.Rules.load(.None)? } catch { e => { std.sys.Stdio.eprintln("blood-hooks: ${e.message}"); return 2 } }
+        let _ = blood_hooks.stop.run(.None, rules)
+        blood_hooks.issues.run(std.os.args())
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "blood_hooks"
+    version: "0.1.0"
+    entry: "blood_hooks.main"
+    toolchain: "0.0.23"
+    ffi: Ffi { symbols: ["geteuid"] }
+}

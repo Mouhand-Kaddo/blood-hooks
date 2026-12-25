@@ -1,0 +1,6 @@
+namespace blood_hooks.safety
+
+/// Appends one JSON line to the audit log. A log that cannot be written never stops the hook.
+pub fn append_audit(log_path: str, line: str) needs { std.sys.Fs, std.sys.Env, blood_hooks.host.Owner } {}
+
+pub fn record_decision(event: blood_hooks.event.Event, decision: blood_hooks.event.Decision, rules: Rules) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, blood_hooks.host.Owner } {}

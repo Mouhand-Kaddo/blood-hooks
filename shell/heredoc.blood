@@ -1,0 +1,15 @@
+namespace blood_hooks.shell
+
+/// A command with every heredoc body blanked out, byte for byte, so offsets still match the original.
+pub struct Masked {
+    pub text: str,
+    /// Substitutions the shell still runs inside unquoted heredoc bodies.
+    pub substitutions: Vec<str>,
+    /// Where each of those sits in the original, as `(start, end)`.
+    pub substitution_spans: Vec<(u64, u64)>,
+    pub depth_exceeded: bool,
+}
+
+pub fn mask_heredocs(command: str) -> Masked {
+    Masked { text: command.clone(), substitutions: [], substitution_spans: [], depth_exceeded: false }
+}

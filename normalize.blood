@@ -1,0 +1,34 @@
+namespace blood_hooks.event
+
+pub fn Agent.from_flag(flag: str) -> Option<Agent> { .None }
+
+pub fn Agent.label(agent: Agent) -> str { "" }
+
+pub fn detect_agent(explicit: Option<Agent>, payload: std.json.Doc) -> Agent needs { std.sys.Env } {
+    explicit ?? .Claude
+}
+
+pub fn normalize(explicit: Option<Agent>, default_event: str, payload: std.json.Doc) -> Event needs { std.sys.Env } {
+    Event {
+        agent: detect_agent(explicit, payload),
+        event_name: default_event.clone(),
+        tool_name: "",
+        tool_kind: .Other,
+        command: .None,
+        file_paths: [],
+        content: .None,
+        cwd: .None,
+        session_id: .None,
+        from_subagent: false,
+        tool_input: "{}",
+    }
+}
+
+/// Why the hook input could not be used, in words for the agent.
+@derive(Show)
+pub struct BadPayload { pub message: str }
+
+/// Reads the hook payload from stdin. Empty input is an empty object; anything but an object fails.
+pub fn read_payload() -> std.json.Doc needs { std.sys.Stdio } fails { BadPayload } {
+    std.json.Doc.new()
+}

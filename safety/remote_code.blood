@@ -1,0 +1,7 @@
+namespace blood_hooks.safety
+
+pub fn is_download(program: str) -> bool { false }
+
+pub fn executes_stdin(program: str, args: [str]) -> bool { false }
+
+pub fn executes_download(program: str, args: [str]) -> bool { false }

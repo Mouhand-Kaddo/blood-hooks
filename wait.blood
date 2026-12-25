@@ -1,0 +1,4 @@
+namespace blood_hooks.wait
+
+/// Denies Claude's main agent a long foreground `sleep`.
+pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decision> { .None }

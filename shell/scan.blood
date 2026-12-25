@@ -1,0 +1,16 @@
+namespace blood_hooks.shell
+
+/// A construct found in shell text: its body is `text[start..end]` and scanning resumes at `next`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64, pub next: u64 }
+
+pub struct Decoded { pub text: str, pub next: u64 }
+
+/// Decodes the inside of `$'..'`, starting after the opening quote.
+pub fn decode_ansi_c(text: str, start: u64) -> Decoded { Decoded { text: "", next: start } }
+
+pub fn scan_arith_subst(text: str, start: u64) -> Option<Span> { .None }
+
+pub fn scan_cmd_subst(text: str, start: u64) -> Option<Span> { .None }
+
+pub fn scan_backtick_subst(text: str, start: u64) -> Option<Span> { .None }

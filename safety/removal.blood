@@ -1,0 +1,22 @@
+namespace blood_hooks.safety
+
+/// Where a command runs: the agent's working directory, and the one after any `cd` so far.
+pub struct Place { pub session: Option<str>, pub dir: Option<str> }
+
+pub fn check_rm(args: [str], place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } { .None }
+
+/// What a `find` command searches and does with the results.
+pub struct Find {
+    pub roots: Vec<str>,
+    pub filtered: bool,
+    pub deletes: bool,
+    /// The commands run by `-exec` and its variants, with `{}` replaced by the `-name` pattern.
+    pub commands: Vec<Vec<str>>,
+}
+
+pub fn Find.parse(args: [str]) -> Find { Find { roots: [], filtered: false, deletes: false, commands: [] } }
+
+pub fn Find.check_deletion(find: Find, place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } { .None }
+
+/// The directory `text` names when used from `dir`, with `~` and `$HOME` expanded.
+pub fn expand_place(text: str, dir: Option<str>) -> Option<str> needs { std.sys.Env } { .None }

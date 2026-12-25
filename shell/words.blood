@@ -1,0 +1,39 @@
+namespace blood_hooks.shell
+
+pub fn is_env_assignment(token: str) -> bool { false }
+
+pub fn is_cmd_subst_token(token: str) -> bool { false }
+
+/// What a short option of `env` does with the words after it.
+@derive(Eq, Show)
+pub enum EnvOption {
+    NotAnOption,
+    Flag,
+    TakesNext,
+    /// `-S` with its words attached, which start at byte `at`.
+    SplitAttached { at: u64 },
+    SplitNext,
+}
+
+pub fn env_option(flag: str) -> EnvOption { .NotAnOption }
+
+/// Whether a cluster of short options ends in one of `value_options` and so takes the next word.
+pub fn takes_next_word(flag: str, value_options: str) -> bool { false }
+
+@derive(Copy, Eq, Show)
+pub struct ShellFlag { pub runs_command: bool, pub takes_next: bool }
+
+pub fn shell_flag(flag: str) -> ShellFlag { ShellFlag { runs_command: false, takes_next: false } }
+
+/// The index of the program a command really runs, past `sudo`, `env`, assignments and the like.
+/// Its name is `basename(tokens[i])` and its arguments are `tokens[i + 1..]`.
+pub fn program_index(tokens: [str]) -> Option<u64> { if tokens.len() == 0 { .None } else { .Some(0) } }
+
+pub fn basename(path: str) -> view str { path[0..path.len()] }
+
+/// The script given to `sh -c` or `eval`.
+pub fn nested_script(program: str, args: [str]) -> Option<str> { .None }
+
+pub fn split_env_words(text: str) -> Vec<str> { [] }
+
+pub fn expand_env_split(args: [str]) -> Option<Vec<str>> { .None }

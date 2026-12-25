@@ -1,0 +1,25 @@
+namespace blood_hooks.safety
+
+@derive(std.Json)
+pub struct Rules {
+    pub blocked_command_substrings: Vec<str> = [],
+    pub protected_paths: Vec<str> = [],
+    pub allow_command_substrings: Vec<str> = [],
+    pub audit_log: Option<str> = .None,
+    pub audit_log_commands: bool = false,
+    pub ask_fallback: Option<str> = .None,
+    pub trusted_roots: Vec<str> = [],
+}
+
+@derive(Show)
+pub struct BadRules { pub message: str }
+
+pub fn Rules.load(explicit_path: Option<str>) -> Rules needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { BadRules } {
+    Rules {}
+}
+
+pub fn Rules.ask_allows(rules: Rules) -> bool { false }
+
+pub fn Rules.trusts(rules: Rules, repo: str) -> bool needs { std.sys.Fs, std.sys.Env } { false }
+
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } { path.clone() }

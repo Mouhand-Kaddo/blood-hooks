@@ -1,0 +1,16 @@
+namespace blood_hooks.shell
+
+pub struct Command {
+    pub tokens: Vec<str>,
+    pub redirects: Vec<str>,
+    pub read_redirects: Vec<str>,
+}
+
+pub struct Pipeline { pub commands: Vec<Command> }
+
+pub struct Parsed { pub pipelines: Vec<Pipeline>, pub depth_exceeded: bool }
+
+pub fn parse(input: str) -> Vec<Pipeline> { [] }
+
+/// Parses text found `depth` levels inside another command, refusing to go too deep.
+pub fn parse_nested(input: str, depth: u8) -> Parsed { Parsed { pipelines: [], depth_exceeded: false } }

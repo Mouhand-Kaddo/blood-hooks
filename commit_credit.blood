@@ -1,0 +1,4 @@
+namespace blood_hooks.commit_credit
+
+/// Denies a commit whose message credits an AI agent.
+pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } { .None }
