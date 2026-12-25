@@ -1,6 +1,6 @@
 namespace blood_hooks
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.1.1"
 /// `tools/build.sh` puts the commit here in the copy it builds.
 priv const COMMIT: str = "unknown"
 priv const BLOCKED: u8 = 2

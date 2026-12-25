@@ -26,7 +26,7 @@ test "help and bad arguments explain themselves" {
     provide { std.sys.SystemProcess } {
         let bare = finish([], "")?
         assert bare.status == 0
-        assert bare.err.starts_with("blood-hooks v0.1.0 (unknown) — cross-agent hook binary")
+        assert bare.err.starts_with("blood-hooks v0.1.1 (unknown) — cross-agent hook binary")
         assert finish(["--help"], "")?.err == bare.err
         let missing = finish(["--agent", "pi"], "")?
         assert missing.status == 2
@@ -38,7 +38,7 @@ test "help and bad arguments explain themselves" {
         assert unknown_agent.err == "blood-hooks: unknown agent 'vim' (use auto|claude|agy|codex|opencode|pi)\n"
         let unknown = finish(["dance"], "")?
         assert unknown.status == 2
-        assert unknown.err.starts_with("blood-hooks: unknown subcommand 'dance'\nblood-hooks v0.1.0 (unknown)")
+        assert unknown.err.starts_with("blood-hooks: unknown subcommand 'dance'\nblood-hooks v0.1.1 (unknown)")
     }
 }
 

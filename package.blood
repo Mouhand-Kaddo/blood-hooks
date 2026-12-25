@@ -1,6 +1,6 @@
 Package {
     name: "blood_hooks"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "blood_hooks.main"
     toolchain: "0.0.23"
     ffi: Ffi { symbols: ["geteuid", "pipe", "fork", "signal", "dup2", "chdir", "execvp", "_exit", "strndup", "free", "close", "kill", "waitpid"] }
