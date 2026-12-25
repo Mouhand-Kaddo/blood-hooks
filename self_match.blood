@@ -3,5 +3,107 @@ namespace blood_hooks.self_match
 @derive(Eq, Show)
 pub enum Outcome { Unchanged, Rewritten { command: str }, Unrewritable { reason: str } }
 
+priv const DENY_REASON: str = "pkill -f / pgrep -f also matches this command's own shell, because its command line contains the pattern, and this pattern could not be rewritten automatically. Use one of:\n- pgrep -x <name> / pkill -x <name> (exact process name)\n- kill \"$$(cat <pidfile>)\" with a PID you saved when starting it\n- systemctl --user stop <unit>\n- bracket one character so the pattern cannot match itself: pgrep -f '[m]anage.py test'"
+
+priv const MAX_NESTING: u8 = 4
+
+@derive(Copy)
+priv struct CannotRewrite {}
+
+@derive(Copy)
+priv struct Range { priv start: u64, priv end: u64 }
+
+/// Who reads a piece of text: a shell `level` quoting levels down, or `env -S`, which has no globs.
+@derive(Copy)
+priv enum Reader { Shell { level: u8 }, EnvSplit }
+
+/// A character to wrap in brackets, and how its opening bracket is escaped there.
+priv struct Bracket { priv at: u64, priv opening: str }
+
 /// Rewrites `pkill -f` and `pgrep -f` patterns so they cannot match the shell running them.
-pub fn rewrite(command: str) -> Outcome { .Unchanged }
+pub fn rewrite(command: str) -> Outcome {
+    if !may_run_process_search(command) {
+        return .Unchanged
+    }
+    let brackets = find_brackets(command) catch {
+        CannotRewrite {} => return .Unrewritable(DENY_REASON.clone()),
+    }
+    if brackets.is_empty() {
+        return .Unchanged
+    }
+    .Rewritten(insert_brackets(command, brackets))
+}
+
+priv fn mentions_process_search(text: str) -> bool {
+    text.contains("pkill") || text.contains("pgrep")
+}
+
+priv fn may_run_process_search(text: str) -> bool {
+    mentions_process_search(text) || text.contains("\\") || text.contains("'") || text.contains("\"")
+}
+
+priv fn find_brackets(command: str) -> Vec<Bracket> fails { CannotRewrite } {
+    let masked = blood_hooks.shell.mask_heredocs(command)
+    if masked.depth_exceeded {
+        fail CannotRewrite {}
+    }
+    let brackets: Vec<Bracket> = []
+    let whole = Range { start: 0, end: masked.text.len() }
+    collect_brackets(masked.text, whole, 0, .Shell(0), mut brackets)?
+    for (start, end) in masked.substitution_spans {
+        collect_brackets(command, Range { start, end }, 1, .Shell(0), mut brackets)?
+    }
+    brackets
+}
+
+priv fn collect_brackets(text: str, range: Range, depth: u8, reader: Reader, mut brackets: Vec<Bracket>) -> () fails { CannotRewrite } {
+    if range.start >= range.end {
+        return
+    }
+    let section = text[range.start..range.end]
+    if depth > MAX_NESTING {
+        if mentions_process_search(section) {
+            fail CannotRewrite {}
+        }
+        return
+    }
+    let split = split_commands(section, range.start)
+    if split.depth_exceeded && mentions_process_search(section) {
+        fail CannotRewrite {}
+    }
+    for substitution in split.substitutions {
+        collect_brackets(text, substitution, depth + 1, reader, mut brackets)?
+    }
+    for command in split.commands {
+        let .Some(at) = blood_hooks.shell.program_index(command.words) else { continue }
+        let program = blood_hooks.shell.basename(command.words[at])
+        let words = command.words.view_of()[at + 1..command.words.len()]
+        let places = command.places.view_of()[at + 1..command.places.len()]
+        if program is "pkill" | "pgrep" {
+            if full_match_pattern(text, words, places) is .Some(pattern) {
+                bracket_pattern(text, pattern, reader, mut brackets)?
+            }
+        } else if nested_script(program, words, places, reader)? is .Some(script) {
+            collect_brackets(text, script.range, depth + 1, script.reader, mut brackets)?
+        }
+    }
+}
+
+priv fn insert_brackets(command: str, brackets: [Bracket]) -> str {
+    let bytes: [u8] = command
+    let result = ""
+    let copied: u64 = 0
+    for bracket in brackets {
+        let after = bracket.at + 1
+        if after > bytes.len() {
+            break
+        }
+        result.push(command[copied..bracket.at])
+        result.push(bracket.opening)
+        result.push(command[bracket.at..after])
+        result.push("]")
+        copied = after
+    }
+    result.push(command[copied..bytes.len()])
+    result
+}

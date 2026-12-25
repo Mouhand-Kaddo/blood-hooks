@@ -1,0 +1,92 @@
+namespace blood_hooks.event
+
+/// What a patch touches: the files it names and the lines it adds.
+priv struct Patch { priv paths: Vec<str>, priv added: str, priv is_structured: bool }
+
+/// Lines a unified diff hunk still has to come, so that its `---` and `+++` lines are read as content.
+@derive(Copy)
+priv struct HunkLines { priv old: u64, priv new: u64 }
+
+priv const ENVELOPE_START: str = "*** Begin Patch"
+
+/// Reads the `*** Begin Patch` format and unified diffs.
+priv fn read_patch(patch: str) -> Patch {
+    let read = Patch { paths: [], added: "", is_structured: false }
+    let in_envelope = patch.contains(ENVELOPE_START)
+    let pending = HunkLines { old: 0, new: 0 }
+    for line in std.text.lines_views(patch) {
+        if line == "*** End Patch" || line == "*** End of File" { continue }
+        if envelope_path(line) is .Some(path) {
+            in_envelope = true
+            add_path(mut read, path)
+        } else if in_envelope {
+            add_line(mut read, line)
+        } else if pending.old > 0 || pending.new > 0 {
+            add_line(mut read, line)
+            pending = after_hunk_line(pending, line)
+        } else if hunk_header(line) is .Some(counts) {
+            pending = counts
+        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
+            add_path(mut read, diff_path(line[4..line.len()]))
+        } else {
+            add_line(mut read, line)
+        }
+    }
+    read.is_structured = read.paths.len() > 0 || patch.contains(ENVELOPE_START) || patch.contains("+++ ") || patch.contains("@@")
+    read
+}
+
+priv fn envelope_path(line: str) -> Option<view str> {
+    if !line.starts_with("*** ") { return .None }
+    for header in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] {
+        if line.starts_with(header) { return .Some(line[header.len()..line.len()]) }
+    }
+    .None
+}
+
+priv fn diff_path(rest: str) -> view str {
+    let end = rest.find("\t") ?? rest.len()
+    let path = std.text.trim_view(rest[0..end])
+    if path.starts_with("a/") || path.starts_with("b/") { path[2..path.len()] } else { path }
+}
+
+priv fn add_path(mut read: Patch, path: str) {
+    let trimmed = std.text.trim(path)
+    if trimmed.len() == 0 || trimmed == "/dev/null" || read.paths.contains(trimmed) { return }
+    read.paths.push(move trimmed)
+}
+
+priv fn add_line(mut read: Patch, line: str) {
+    if !line.starts_with("+") { return }
+    read.added.push(line[1..line.len()])
+    read.added.push("\n")
+}
+
+priv fn after_hunk_line(pending: HunkLines, line: str) -> HunkLines {
+    let old = if pending.old > 0 { pending.old - 1 } else { 0 }
+    let new = if pending.new > 0 { pending.new - 1 } else { 0 }
+    if line.starts_with("+") {
+        HunkLines { old: pending.old, new }
+    } else if line.starts_with("-") {
+        HunkLines { old, new: pending.new }
+    } else if line.starts_with("\\") {
+        pending
+    } else {
+        HunkLines { old, new }
+    }
+}
+
+priv fn hunk_header(line: str) -> Option<HunkLines> {
+    if !line.starts_with("@@ ") { return .None }
+    let ranges = line[3..line.len()]
+    let end = try { ranges.find(" @@")? } catch { NotFound {} => return .None }
+    let words = std.text.words_views(ranges[0..end])
+    if words.len() < 2 { return .None }
+    .Some(HunkLines { old: line_count(words[0], "-")?, new: line_count(words[1], "+")? })
+}
+
+priv fn line_count(range: str, sign: str) -> Option<u64> {
+    if !range.starts_with(sign) { return .None }
+    let at = try { range.find(",")? } catch { NotFound {} => return .Some(1) }
+    try { .Some(std.num.parse_u64(range[at + 1..range.len()])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}

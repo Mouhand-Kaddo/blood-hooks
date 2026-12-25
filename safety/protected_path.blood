@@ -1,0 +1,82 @@
+namespace blood_hooks.safety
+
+priv const MAX_LINKS: u64 = 16
+
+/// Why `path` is off limits, or `.None` when it may be used.
+pub fn protected_path_reason(path: str, cwd: Option<str>, rules: Rules) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let spelled = spelling_reason(path, rules)
+    if spelled is .Some(_) { return spelled }
+    let target = physical_target(path, cwd)
+    if target == path { return .None }
+    let .Some(reason) = spelling_reason(target, rules) else { return .None }
+    .Some("$reason (via $path)")
+}
+
+/// Where `path` leads once links are followed, even when nothing stands there yet.
+priv fn physical_target(path: str, cwd: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let candidate = join_path(cwd ?? "", expand_tilde(path))
+    for _step in 0..MAX_LINKS {
+        if canonical_path(candidate) is .Some(physical) { return physical.clone() }
+        let folder = if parent_path(candidate) is .Some(parent) { parent.to_owned() } else { "." }
+        if link_target(candidate) is .Some(target) {
+            candidate = join_path(folder, target)
+            continue
+        }
+        if file_name(candidate) is .Some(name) && canonical_path(folder) is .Some(physical_folder) {
+            return join_path(physical_folder, name)
+        }
+        return candidate
+    }
+    candidate
+}
+
+/// What the link at `path` points to, or `.None` when no link stands there.
+priv fn link_target(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Judges a path by its text alone.
+priv fn spelling_reason(path: str, rules: Rules) -> Option<str> needs { std.sys.Env } {
+    let name: view str = name_or_all(path)
+    if name.starts_with(".env.") && is_env_template(name) { return .None }
+    if name == ".env" || name.starts_with(".env.") { return .Some("Accessing .env file is blocked: $path") }
+    let normal = std.text.replace_ascii_byte(path, '\\', '/')
+    if is_key_file(normal) { return .Some("Accessing sensitive credential/key file is blocked: $path") }
+    for custom in rules.protected_paths {
+        if !custom.is_empty() && (name == custom || matches_custom_path(normal, custom)) {
+            return .Some("Protected path matched custom rule ($custom): $path")
+        }
+    }
+    .None
+}
+
+/// The file name in `path`, or all of `path` when it ends in no name.
+priv fn name_or_all(path: str) -> view str {
+    if file_name(path) is .Some(name) { name } else { path[0..path.len()] }
+}
+
+priv fn is_env_template(name: str) -> bool {
+    name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".template") || name.ends_with(".dist")
+}
+
+priv fn matches_custom_path(path: str, custom: str) -> bool needs { std.sys.Env } {
+    let wanted = std.text.replace_ascii_byte(expand_tilde(custom), '\\', '/')
+    path == wanted || path.ends_with("/$wanted")
+}
+
+priv fn is_key_file(path: str) -> bool {
+    let name: view str = name_or_all(path)
+    match name {
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | ".netrc" => true,
+        _ => path == ".aws/credentials" || path.ends_with("/.aws/credentials") || name.ends_with(".p12") || (name.ends_with(".pem") && !is_public_certificate(name)),
+    }
+}
+
+priv fn is_public_certificate(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("key") { return false }
+    for marker in ["cert", "chain", "bundle", "pub", "ca."] {
+        if lower.contains(marker) { return true }
+    }
+    false
+}

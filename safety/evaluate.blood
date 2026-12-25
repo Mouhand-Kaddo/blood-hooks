@@ -1,6 +1,278 @@
 namespace blood_hooks.safety
 
-pub fn evaluate(event: blood_hooks.event.Event, rules: Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } { .Allow }
+priv const MAX_NESTING: u8 = 4
+priv const FORK_BOMB: str = ":(){:|:&};"
 
-/// Why `path` is off limits, or `.None` when it may be used.
-pub fn protected_path_reason(path: str, cwd: Option<str>, rules: Rules) -> Option<str> needs { std.sys.Fs, std.sys.Env } { .None }
+pub fn evaluate(event: blood_hooks.event.Event, rules: Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
+    match event.tool_kind {
+        .Shell => if event.command is .Some(command) { evaluate_command_line(command, event.cwd, rules) } else { .Allow },
+        .FileWrite => {
+            if first_protected(event.file_paths, event.cwd, rules) is .Some(reason) { return deny(reason) }
+            if event.content is .Some(content) && secret_reason(content) is .Some(reason) { return deny(reason) }
+            .Allow
+        }
+        .FileRead => if first_protected(event.file_paths, event.cwd, rules) is .Some(reason) { deny(reason) } else { .Allow },
+        .Other => .Allow,
+    }
+}
+
+priv fn evaluate_command_line(command: str, cwd: Option<str>, rules: Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
+    let decision = evaluate_shell(command, Place { session: cwd.clone(), dir: cwd.clone() }, rules, 0)
+    if !(decision is .Allow) { return decision }
+    match blood_hooks.self_match.rewrite(command) {
+        .Unchanged => .Allow,
+        .Rewritten { command: rewritten } => .Rewrite { command: rewritten },
+        .Unrewritable { reason } => .Deny { reason },
+    }
+}
+
+priv fn first_protected(paths: [str], cwd: Option<str>, rules: Rules) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for path in paths {
+        let reason = protected_path_reason(path, cwd, rules)
+        if reason is .Some(_) { return reason }
+    }
+    .None
+}
+
+priv fn deny(reason: str) -> blood_hooks.event.Decision { .Deny { reason: reason.clone() } }
+
+priv fn nesting_exceeded() -> blood_hooks.event.Decision { deny("Shell command nesting exceeded maximum inspection depth") }
+
+priv fn remote_code_blocked() -> blood_hooks.event.Decision {
+    deny("Piping remote download (curl/wget) directly into a shell/interpreter is blocked")
+}
+
+/// Checks shell text found `depth` levels inside the agent's command.
+priv fn evaluate_shell(text: str, place: Place, rules: Rules, depth: u8) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
+    if depth > MAX_NESTING { return nesting_exceeded() }
+    if first_contained(text, rules.allow_command_substrings) is .Some(_) { return .Allow }
+    if contains_ignoring_spaces(text, FORK_BOMB) { return deny("Fork bomb pattern detected") }
+    if first_contained(text, rules.blocked_command_substrings) is .Some(blocked) { return deny("Matched custom blocked pattern: $blocked") }
+
+    let parsed = blood_hooks.shell.parse_nested(text, depth)
+    if parsed.depth_exceeded { return nesting_exceeded() }
+    let here = Place { session: place.session.clone(), dir: place.dir.clone() }
+    let verdict: Option<blood_hooks.event.Decision> = .None
+    for pipeline in parsed.pipelines {
+        let downloading = false
+        for command in pipeline.commands {
+            if redirect_danger(command, here.dir, rules) is .Some(reason) { return deny(reason) }
+            let expanded: Vec<str> = []
+            let index: u64 = match find_program(command.tokens, mut expanded, depth) {
+                .Missing => { continue }
+                .TooDeep => { return nesting_exceeded() }
+                .At { index } => index,
+            }
+            let words: [str] = if expanded.is_empty() { command.tokens } else { expanded }
+            let program: view str = blood_hooks.shell.basename(words[index])
+            let args: [str] = words[index + 1..words.len()]
+            if downloading && executes_stdin(program, args) { return remote_code_blocked() }
+            if is_download(program) { downloading = true }
+            let decision = evaluate_program(program, args, here, rules, depth)
+            if decision is .Deny { .. } { return decision }
+            tighten(mut verdict, .Some(decision))
+            if program == "cd" {
+                let folder = folder_after_cd(args, here.dir)
+                if folder is .Some(_) { here.dir = folder }
+            }
+        }
+    }
+    verdict.unwrap_or(.Allow)
+}
+
+priv fn first_contained(text: str, needles: [str]) -> Option<str> {
+    for needle in needles {
+        if !needle.is_empty() && text.contains(needle) { return .Some(needle.clone()) }
+    }
+    .None
+}
+
+priv fn contains_ignoring_spaces(text: str, pattern: str) -> bool {
+    let bytes: [u8] = text
+    let wanted: [u8] = pattern
+    for start in 0..bytes.len() {
+        if wanted.len() == 0 || bytes[start] != wanted[0] { continue }
+        let at = start
+        let matched: u64 = 0
+        while at < bytes.len() && matched < wanted.len() && (bytes[at] == wanted[matched] || is_ascii_space(bytes[at])) {
+            if bytes[at] == wanted[matched] { matched += 1 }
+            at += 1
+        }
+        if matched == wanted.len() { return true }
+    }
+    false
+}
+
+priv fn is_ascii_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0c }
+
+priv fn redirect_danger(command: blood_hooks.shell.Command, dir: Option<str>, rules: Rules) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for target in command.redirects {
+        if is_block_device(target) { return .Some("Raw write to block device blocked: > $target") }
+    }
+    let written = first_protected(command.redirects, dir, rules)
+    if written is .Some(_) { return written }
+    first_protected(command.read_redirects, dir, rules)
+}
+
+@derive(Copy)
+priv enum Program { Missing, TooDeep, At { index: u64 } }
+
+/// Finds the program `tokens` really run. When `env -S` supplies it, `expanded` receives the words it splits
+/// into and the index points there; otherwise `expanded` stays empty.
+priv fn find_program(tokens: [str], mut expanded: Vec<str>, depth: u8) -> Program {
+    let level = depth
+    while level <= MAX_NESTING {
+        let words: [str] = if expanded.is_empty() { tokens } else { expanded }
+        let .Some(index) = blood_hooks.shell.program_index(words) else { return .Missing }
+        if index >= words.len() { return .Missing }
+        if blood_hooks.shell.basename(words[index]) != "env" { return .At { index } }
+        let .Some(next) = blood_hooks.shell.expand_env_split(words[index + 1..words.len()]) else { return .At { index } }
+        expanded = next
+        level += 1
+    }
+    .TooDeep
+}
+
+priv fn folder_after_cd(args: [str], dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    for arg in args {
+        if arg.starts_with("-") { continue }
+        if arg.contains("`") { return .None }
+        let folder = expand_place(arg, dir)
+        if folder is .Some(path) && path.contains("$$") { return .None }
+        return folder
+    }
+    .None
+}
+
+/// Checks one command, and any command it carries in its arguments.
+priv fn evaluate_program(program: str, args: [str], place: Place, rules: Rules, depth: u8) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
+    if executes_download(program, args) { return remote_code_blocked() }
+    let verdict: Option<blood_hooks.event.Decision> = .None
+    if blood_hooks.shell.nested_script(program, args) is .Some(script) {
+        tighten(mut verdict, .Some(evaluate_shell(script, place, rules, depth + 1)))
+    }
+    if program == "find" {
+        let find = Find.parse(args)
+        tighten(mut verdict, find.check_deletion(place, rules))
+        for command in find.commands {
+            let .Some(decision) = evaluate_carried(command, place, rules, depth + 1) else { return nesting_exceeded() }
+            tighten(mut verdict, .Some(decision))
+        }
+    } else if program == "xargs" {
+        let command: [str] = args[xargs_command_start(args)..args.len()]
+        let .Some(decision) = evaluate_carried(command, place, rules, depth + 1) else { return nesting_exceeded() }
+        tighten(mut verdict, .Some(decision))
+    }
+    tighten(mut verdict, check_program(program, args, place, rules))
+    verdict.unwrap_or(.Allow)
+}
+
+/// The decision on a command carried by `find` or `xargs`, or `.None` when it is nested too deep to tell.
+priv fn evaluate_carried(tokens: [str], place: Place, rules: Rules, depth: u8) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } {
+    let expanded: Vec<str> = []
+    match find_program(tokens, mut expanded, depth) {
+        .Missing => .Some(.Allow),
+        .TooDeep => .None,
+        .At { index } => {
+            let words: [str] = if expanded.is_empty() { tokens } else { expanded }
+            let program: view str = blood_hooks.shell.basename(words[index])
+            .Some(evaluate_program(program, words[index + 1..words.len()], place, rules, depth))
+        }
+    }
+}
+
+priv fn xargs_command_start(args: [str]) -> u64 {
+    let at: u64 = 0
+    while at < args.len() && args[at].starts_with("-") {
+        let words_used: u64 = if xargs_option_takes_value(args[at]) { 2 } else { 1 }
+        at += words_used
+    }
+    std.num.min(at, args.len())
+}
+
+priv fn xargs_option_takes_value(option: str) -> bool {
+    match option {
+        "--max-args" | "--max-procs" | "--max-chars" | "--arg-file" | "--delimiter" => true,
+        _ => blood_hooks.shell.takes_next_word(option, "InPLdaEs"),
+    }
+}
+
+/// Checks a command on its own, without what it carries.
+priv fn check_program(program: str, args: [str], place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } {
+    if first_protected(files_read(program, args), place.dir, rules) is .Some(reason) { return .Some(deny(reason)) }
+    match program {
+        "rm" => check_rm(args, place, rules),
+        "wipefs" | "fdisk" | "parted" => .Some(formatting_blocked(program)),
+        "dd" => check_dd(args),
+        "chmod" | "chown" => check_ownership_change(program, args),
+        "git" => check_git(args),
+        "docker" => check_docker(args),
+        "terraform" => if names_operand(args, "destroy") { .Some(deny("terraform destroy is blocked")) } else { .None },
+        "npm" | "pnpm" | "yarn" | "cargo" => check_publish(program, args),
+        "psql" | "mysql" | "sqlite3" | "mariadb" => check_sql(program, args),
+        _ => if program.starts_with("mkfs") { .Some(formatting_blocked(program)) } else { .None },
+    }
+}
+
+priv fn formatting_blocked(program: str) -> blood_hooks.event.Decision { deny("Disk formatting / partitioning command blocked: $program") }
+
+priv fn check_dd(args: [str]) -> Option<blood_hooks.event.Decision> {
+    for arg in args {
+        if arg.starts_with("of=") && is_block_device(arg[3..arg.len()]) {
+            return .Some(deny("dd writing directly to block device blocked: $arg"))
+        }
+    }
+    .None
+}
+
+priv fn is_block_device(path: str) -> bool {
+    if !path.starts_with("/dev/") { return false }
+    for prefix in ["/dev/sd", "/dev/nvme", "/dev/vd", "/dev/hd", "/dev/disk", "/dev/mmcblk"] {
+        if path.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn check_ownership_change(program: str, args: [str]) -> Option<blood_hooks.event.Decision> {
+    let reaches_root = contains_word(args, "/") || contains_word(args, "/*")
+    if !reaches_root || !has_option(args, "--recursive", "R") { return .None }
+    .Some(deny("Recursive $program on root filesystem '/' is blocked"))
+}
+
+/// Whether `args` hold the option `long`, or its one-letter form alone or in a cluster.
+priv fn has_option(args: [str], long: str, letter: str) -> bool {
+    for arg in args {
+        if arg == long || (is_short_option(arg) && arg.contains(letter)) { return true }
+    }
+    false
+}
+
+priv fn check_docker(args: [str]) -> Option<blood_hooks.event.Decision> {
+    let .Some(first) = next_operand(args, 0) else { return .None }
+    let .Some(second) = next_operand(args, first + 1) else { return .None }
+    if args[first] != "system" || args[second] != "prune" || !has_option(args, "--all", "a") { return .None }
+    .Some(deny("docker system prune -a is blocked"))
+}
+
+/// The first argument at or after `from` that is neither an option nor a substitution.
+priv fn next_operand(args: [str], from: u64) -> Option<u64> {
+    for at in from..args.len() {
+        if !args[at].starts_with("-") && !blood_hooks.shell.is_cmd_subst_token(args[at]) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn names_operand(args: [str], wanted: str) -> bool {
+    if next_operand(args, 0) is .Some(at) { args[at] == wanted } else { false }
+}
+
+priv fn check_publish(program: str, args: [str]) -> Option<blood_hooks.event.Decision> {
+    if !names_operand(args, "publish") || contains_word(args, "--dry-run") { return .None }
+    .Some(.Ask { reason: "Package publish requires explicit confirmation: $program publish" })
+}
+
+priv fn check_sql(program: str, args: [str]) -> Option<blood_hooks.event.Decision> {
+    let statement = std.text.ascii_upper_str(std.text.join(args.to_vec(), " "))
+    if !statement.contains("DROP DATABASE") && !statement.contains("DROP SCHEMA") { return .None }
+    .Some(deny("Destructive SQL statement blocked in $program"))
+}

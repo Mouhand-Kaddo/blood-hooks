@@ -1,0 +1,62 @@
+namespace blood_hooks.safety
+
+priv fn removal(target: str) -> Option<str> needs { std.sys.Env } {
+    let place = Place { session: .Some("/home/me/Projects/app"), dir: .Some("/home/me/Projects/app/sub") }
+    match check_rm(["-rf", target.clone()], place, Rules { trusted_roots: ["", "~/Projects"] }) {
+        .Some(.Deny { reason }) => .Some(reason),
+        .Some(.Ask { .. }) => .Some("ask"),
+        .Some(.Allow) | .Some(.Rewrite { .. }) | .None => .None,
+    }
+}
+
+test "says why a folder is too broad to remove" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me/")
+        for (target, what) in [
+            ("..//", "the working directory or its parent"),
+            ("//etc/./nginx/*", "a system directory"),
+            ("/tmp/../home/{*,.*}", "a system directory"),
+            ("$$HOME/x/..", "a system directory"),
+            ("$$PWD/..", "the whole working directory; name what to delete inside it instead"),
+            ("~/Projects/*", "the whole working directory; name what to delete inside it instead"),
+            ("$${HOME}/.ssh", "settings or credentials in the home directory"),
+        ] {
+            assert removal(target) == .Some("Catastrophic recursive rm blocked on target: $target ($what)")
+        }
+        assert removal("~/old") == .Some("ask")
+        for target in ["*", "~/.cache", "~/Projects/other", "/tmp/x*", "$$HOMELESS", "/etc/nginx/x"] { assert removal(target) is .None }
+    }
+}
+
+test "only a recursive rm is judged" {
+    provide { std.sys.Env.Test } {
+        let place = Place { session: .None, dir: .None }
+        assert check_rm(["/", "-f"], place, Rules {}) is .None
+        assert check_rm(["--", "-r", "/"], place, Rules {}) is .None
+        assert check_rm(["/", "-fR"], place, Rules {}) is .Some(.Deny { .. })
+        assert check_rm(["-r", "relative"], place, Rules {}) is .None
+    }
+}
+
+test "reads the parts of a find command" {
+    let find = Find.parse(["-L", "a", "b", "-name", "*.pyc", "-exec", "/bin/rm", "{}", ";", "-exec", "cat", "{}"])
+    assert find.roots == ["a", "b"]
+    assert find.filtered && find.deletes
+    assert find.commands == [["/bin/rm", "*.pyc"], ["cat", "*.pyc"]]
+    let whole = Find.parse(["-name", "*", "-delete"])
+    assert whole.roots == ["."] && whole.deletes && !whole.filtered
+    assert Find.parse(["-name"]).filtered
+}
+
+test "expand_place needs a folder for relative places" {
+    provide { std.sys.Env.Test } {
+        assert expand_place("~/a", .None) is .None
+        assert expand_place("a", .None) is .None
+        assert expand_place("$$PWD", .None) is .None
+        assert expand_place("/a", .None) == .Some("/a")
+        assert expand_place("$$PWD//a", .Some("/w")) == .Some("/w/a")
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert expand_place("~", .None) == .Some("/home/me/")
+        assert expand_place("~bob", .Some("/w")) == .Some("/w/~bob")
+    }
+}

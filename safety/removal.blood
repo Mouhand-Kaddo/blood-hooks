@@ -3,20 +3,243 @@ namespace blood_hooks.safety
 /// Where a command runs: the agent's working directory, and the one after any `cd` so far.
 pub struct Place { pub session: Option<str>, pub dir: Option<str> }
 
-pub fn check_rm(args: [str], place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } { .None }
+pub fn check_rm(args: [str], place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Env } {
+    if !removes_folders(args) { return .None }
+    let verdict: Option<blood_hooks.event.Decision> = .None
+    let options_ended = false
+    for arg in args {
+        if options_ended || !arg.starts_with("-") || arg == "-" {
+            tighten(mut verdict, check_target(arg, place, rules))
+        } else if arg == "--" {
+            options_ended = true
+        }
+    }
+    verdict
+}
+
+priv fn removes_folders(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--" { return false }
+        if arg == "--recursive" || (is_short_option(arg) && (arg.contains("r") || arg.contains("R"))) { return true }
+    }
+    false
+}
+
+/// Keeps the stricter of two answers, and the earlier of two equally strict ones.
+priv fn tighten(mut verdict: Option<blood_hooks.event.Decision>, move next: Option<blood_hooks.event.Decision>) {
+    if strictness(next) > strictness(verdict) { verdict = next }
+}
+
+priv fn strictness(decision: Option<blood_hooks.event.Decision>) -> u64 {
+    match decision {
+        .Some(.Deny { .. }) => 2,
+        .Some(.Ask { .. }) => 1,
+        .Some(.Allow) | .Some(.Rewrite { .. }) | .None => 0,
+    }
+}
 
 /// What a `find` command searches and does with the results.
 pub struct Find {
     pub roots: Vec<str>,
+    /// Whether a test narrows the search enough that its starting folder is not itself the target.
     pub filtered: bool,
     pub deletes: bool,
     /// The commands run by `-exec` and its variants, with `{}` replaced by the `-name` pattern.
     pub commands: Vec<Vec<str>>,
 }
 
-pub fn Find.parse(args: [str]) -> Find { Find { roots: [], filtered: false, deletes: false, commands: [] } }
+pub fn Find.parse(args: [str]) -> Find {
+    let find = Find { roots: [], filtered: false, deletes: false, commands: [] }
+    let at: u64 = 0
+    while at < args.len() && (args[at] == "-H" || args[at] == "-L" || args[at] == "-P") { at += 1 }
+    while at < args.len() && !args[at].starts_with("-") && args[at] != "!" && args[at] != "(" {
+        find.roots.push(args[at].clone())
+        at += 1
+    }
+    if find.roots.is_empty() { find.roots.push(".") }
 
-pub fn Find.check_deletion(find: Find, place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } { .None }
+    let name: Option<str> = .None
+    while at < args.len() {
+        let word = args[at]
+        at += 1
+        match word {
+            "-delete" => { find.deletes = true }
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let end = command_end(args, at)
+                let command = args[at..end].to_vec()
+                if command.get_view(0) is .Some(program) && blood_hooks.shell.basename(program) == "rm" { find.deletes = true }
+                find.commands.push(command)
+                at = end + 1
+            }
+            "-empty" => { find.filtered = true }
+            _ => {
+                if !is_find_filter(word) { continue }
+                let value: Option<str> = if at < args.len() { .Some(args[at].clone()) } else { .None }
+                at += 1
+                if value is .Some(pattern) && (pattern == "*" || pattern == ".*") { continue }
+                find.filtered = true
+                if word == "-name" { name = value }
+            }
+        }
+    }
+    if name is .Some(pattern) { name_results(mut find.commands, pattern) }
+    find
+}
+
+/// Where the command starting at `from` meets its closing `;` or `+`.
+priv fn command_end(args: [str], from: u64) -> u64 {
+    let end = from
+    while end < args.len() && args[end] != ";" && args[end] != "+" { end += 1 }
+    end
+}
+
+priv fn name_results(mut commands: Vec<Vec<str>>, pattern: str) {
+    for command in mut commands {
+        for word in mut command {
+            if word == "{}" { word = pattern.clone() }
+        }
+    }
+}
+
+priv fn is_find_filter(word: str) -> bool {
+    match word {
+        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex" | "-iregex" | "-lname" | "-ilname"
+        | "-size" | "-newer" | "-mtime" | "-mmin" | "-atime" | "-amin" | "-ctime" | "-cmin" | "-user" | "-group" | "-perm"
+        | "-inum" | "-samefile" | "-links" => true,
+        _ => false,
+    }
+}
+
+pub fn Find.check_deletion(find: Find, place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Env } {
+    if !find.deletes || find.filtered { return .None }
+    let verdict: Option<blood_hooks.event.Decision> = .None
+    for root in find.roots { tighten(mut verdict, check_target(root, place, rules)) }
+    verdict
+}
+
+priv fn check_target(target: str, place: Place, rules: Rules) -> Option<blood_hooks.event.Decision> needs { std.sys.Env } {
+    let .Some(danger) = target_danger(target, place, rules) else { return .None }
+    match danger {
+        .Catastrophic { what } => .Some(.Deny { reason: "Catastrophic recursive rm blocked on target: $target ($what)" }),
+        .HomeFolder => .Some(.Ask { reason: "recursive rm of a top-level folder in the home directory requires confirmation: $target" }),
+    }
+}
+
+priv enum Danger { Catastrophic { what: str }, HomeFolder }
+
+priv fn target_danger(target: str, place: Place, rules: Rules) -> Option<Danger> needs { std.sys.Env } {
+    if is_here_or_above(target) { return .Some(.Catastrophic { what: "the working directory or its parent" }) }
+    let .Some(path) = absolute_target(target, place.dir) else { return .None }
+    if is_system_path(path) { return .Some(.Catastrophic { what: "a system directory" }) }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(folder) && is_within(folder, path) { return .Some(.Catastrophic { what: "the home directory" }) }
+    if place.session is .Some(folder) && is_within(folder, path) {
+        return .Some(.Catastrophic { what: "the whole working directory; name what to delete inside it instead" })
+    }
+    for root in rules.trusted_roots {
+        if !root.is_empty() && is_within(expand_tilde(root), path) {
+            return .Some(.Catastrophic { what: "a project folder listed in trusted_roots" })
+        }
+    }
+    if home is .Some(folder) { danger_in_home(path, folder) } else { .None }
+}
+
+/// `rm` refuses `.` and `..`, but the agent should hear why before it tries something broader.
+priv fn is_here_or_above(target: str) -> bool {
+    let bytes: [u8] = target
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let name: view str = target[0..end]
+    name == "." || name == ".."
+}
+
+priv fn is_system_path(path: str) -> bool {
+    match path {
+        "/" | "/bin" | "/boot" | "/dev" | "/etc" | "/home" | "/lib" | "/lib64" | "/media" | "/mnt" | "/opt" | "/proc" | "/root"
+        | "/run" | "/sbin" | "/srv" | "/sys" | "/usr" | "/var" | "/Applications" | "/Library" | "/System" | "/Users" => true,
+        _ => if parent_path(path) is .Some(parent) { holds_only_system_folders(parent) } else { false },
+    }
+}
+
+/// Folders whose direct children are as important as the folder itself.
+priv fn holds_only_system_folders(path: str) -> bool {
+    match path {
+        "/boot" | "/etc" | "/home" | "/usr" | "/var" | "/Applications" | "/Library" | "/System" | "/Users" => true,
+        _ => false,
+    }
+}
+
+priv fn danger_in_home(path: str, home: str) -> Option<Danger> {
+    let .Some(parent) = parent_path(path) else { return .None }
+    if !is_same_path(parent, home) { return .None }
+    let .Some(name) = file_name(path) else { return .None }
+    match name {
+        ".aws" | ".config" | ".gnupg" | ".kube" | ".local" | ".ssh" => .Some(.Catastrophic { what: "settings or credentials in the home directory" }),
+        _ => if name.starts_with(".") { .None } else { .Some(.HomeFolder) },
+    }
+}
+
+/// The directory a target empties or removes, without `.` and `..`. `dir/*` counts as `dir`.
+priv fn absolute_target(target: str, dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    let .Some(expanded) = expand_place(target, dir) else { return .None }
+    let path = ""
+    let at: u64 = 0
+    while next_part(expanded, at) is .Some(part) {
+        at = part.end
+        match expanded[part.start..part.end] {
+            "." => {}
+            ".." => { drop_last(mut path) }
+            name => { path = join_path(path, name) }
+        }
+    }
+    while ends_in_catch_all(path) { drop_last(mut path) }
+    .Some(path)
+}
+
+priv fn drop_last(mut path: str) {
+    let end = if parent_path(path) is .Some(parent) { parent.len() } else { path.len() }
+    path = path[0..end].clone()
+}
+
+priv fn ends_in_catch_all(path: str) -> bool {
+    if file_name(path) is .Some(name) { matches_everything(name) } else { false }
+}
+
+/// Whether `name` is a pattern such as `*`, `.*` or `{*,.*}` with nothing to narrow it.
+priv fn matches_everything(name: str) -> bool {
+    let bytes: [u8] = name
+    let has_star = false
+    for byte in bytes {
+        match byte {
+            '*' => { has_star = true }
+            '.' | '?' | '[' | ']' | '!' | '^' | '{' | '}' | ',' => {}
+            _ => { return false }
+        }
+    }
+    has_star
+}
 
 /// The directory `text` names when used from `dir`, with `~` and `$HOME` expanded.
-pub fn expand_place(text: str, dir: Option<str>) -> Option<str> needs { std.sys.Env } { .None }
+pub fn expand_place(text: str, dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    for name in ["~", "$$HOME", "$${HOME}"] {
+        if rest_after(text, name) is .Some(rest) {
+            let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+            return .Some(join_path(home, rest))
+        }
+    }
+    let .Some(base) = dir else { return if is_absolute(text) { .Some(text.clone()) } else { .None } }
+    for name in ["$$PWD", "$${PWD}"] {
+        if rest_after(text, name) is .Some(rest) { return .Some(join_path(base, rest)) }
+    }
+    .Some(join_path(base, text))
+}
+
+/// What follows the folder `name` stands for in `text`, without leading separators.
+priv fn rest_after(text: str, name: str) -> Option<view str> {
+    if !text.starts_with(name) { return .None }
+    let bytes: [u8] = text
+    let start = name.len()
+    if start < bytes.len() && bytes[start] != '/' { return .None }
+    while start < bytes.len() && bytes[start] == '/' { start += 1 }
+    .Some(text[start..bytes.len()])
+}

@@ -1,0 +1,68 @@
+namespace blood_hooks.safety
+
+priv const HOME_RULES: str = "/home/me/.config/blood-hooks/rules.json"
+
+priv fn load_after(path: str, text: str, explicit: Option<str>) -> Rules needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { BadRules, std.sys.IoError } {
+    write_file(path, text)?
+    Rules.load(explicit)?
+}
+
+test "reads the config folder, ignoring unknown keys and defaulting missing ones" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let rules = load_after(HOME_RULES, "{\"protected_paths\":[\"a\"],\"later\":{\"x\":1},\"ask_fallback\":\"ALLOW\",\"audit_log\":null}", .None)?
+        assert rules.protected_paths == ["a"]
+        assert rules.trusted_roots.is_empty() && rules.audit_log is .None && !rules.audit_log_commands
+        assert rules.ask_allows()
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert Rules.load(.None)?.protected_paths.is_empty()
+        assert load_after("/xdg/blood-hooks/rules.json", "{\"audit_log_commands\":true}", .None)?.audit_log_commands
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a broken default config warns and falls back" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        for broken in ["", "nope", "[1]", "{\"protected_paths\":null}", "{\"protected_paths\":[1]}", "{\"audit_log_commands\":\"yes\"}", "{} trailing"] {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert load_after(HOME_RULES, broken, .None)?.protected_paths.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("blood-hooks: warning: invalid JSON in '$HOME_RULES'")
+        }
+    }
+}
+
+test "an explicit config must exist and be valid" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert (try Rules.load(.Some("/missing.json"))) is .Err(_)
+        write_file("/bad.json", "{")?
+        assert (try Rules.load(.Some("/bad.json"))) is .Err(_)
+        assert load_after("/good.json", "{\"trusted_roots\":[\"/x\"]}", .Some("/good.json"))?.trusted_roots == ["/x"]
+    }
+}
+
+test "trusts folders below a root, through links" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        write_file("/home/me/work/app/file", "")?
+        write_file("/home/me/workshop/file", "")?
+        std.sys.Fs.symlink("/home/me/work", "/w")?
+        let rules = Rules { trusted_roots: ["", "/missing", "~/work"] }
+        assert rules.trusts("/home/me/work/app")
+        assert rules.trusts("/w/app")
+        assert !rules.trusts("/home/me/workshop")
+        assert !rules.trusts("/home/me/work/none")
+        assert !Rules {}.trusts("/home/me/work")
+    }
+}
+
+test "expand_tilde only touches a leading ~/" {
+    provide { std.sys.Env.Test } {
+        assert expand_tilde("~/a") == "~/a"
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert expand_tilde("~/a") == "/home/me/a"
+        assert expand_tilde("~//etc") == "/etc"
+        assert expand_tilde("~") == "~"
+        assert expand_tilde("/x/~/a") == "/x/~/a"
+    }
+}

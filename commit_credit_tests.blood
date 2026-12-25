@@ -1,0 +1,61 @@
+namespace blood_hooks.commit_credit
+
+priv fn denied_in(cwd: str, command: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let event = blood_hooks.event.Event {
+        agent: .Codex, event_name: "PreToolUse", tool_name: "Bash", tool_kind: .Shell, command: .Some(command.clone()), file_paths: [],
+        content: .None, cwd: .Some(cwd.clone()), session_id: .None, from_subagent: false, tool_input: "{}",
+    }
+    check(event) is .Some(.Deny { .. })
+}
+
+test "denies commits that credit an agent" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for command in [
+            "git commit -m \"feat: x\n\nRefs #1\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\"",
+            "git add -A && git commit -q -F - <<'EOF'\nfeat: x\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF",
+            "git commit -m \"$$(cat <<'EOF'\nfeat: x\n\nCo-authored-by: Claude Code <x@y.z>\nEOF\n)\"",
+            "git -C /repo commit --amend --trailer 'Co-Authored-By: Codex <noreply@openai.com>'",
+            "git commit -m x -m 'Claude-Session: https://claude.ai/code/1'",
+            "git commit -m x -m '🤖 Generated with [Claude Code](https://claude.com/claude-code)'",
+            "bash -c \"git commit -m 'x' -m 'Co-Authored-By: Claude <noreply@anthropic.com>'\"",
+            "git merge --no-ff topic -m 'Co-Authored-By: Claude Sonnet 5.6 (1M context) <a@b.c>'",
+        ] {
+            assert denied_in("/", command)
+        }
+    }
+}
+
+test "allows people, pull requests and commands that remove the line" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for command in [
+            "git commit -m 'feat: x'",
+            "git commit -m 'x\n\nCo-Authored-By: Claude Dupont <claude@example.fr>'",
+            "git commit -m 'docs: explain the Co-Authored-By: Claude line'",
+            "git commit --amend -m \"$$(git log -1 --format=%B | sed '/^Co-Authored-By: Claude/d')\"",
+            "git log --grep 'Co-Authored-By: Claude <noreply@anthropic.com>'",
+            "gh pr create --body 'Generated with [Claude Code](https://claude.com/claude-code)'",
+            "git commit -m x && gh pr create --body 'Created with Claude Opus 5.6 in Claude Code.'",
+        ] {
+            assert !denied_in("/", command)
+        }
+    }
+}
+
+test "reads the message file a commit names" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/")
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/credited", "feat: x\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n")?
+        std.sys.write_text("/work/clean", "feat: x\n")?
+        assert denied_in("/work", "git commit -F credited")
+        assert denied_in("/work", "git commit -Fcredited")
+        assert denied_in("/work", "git commit --file=credited")
+        assert denied_in("/", "cd /work && git commit -F credited")
+        assert denied_in("/", "git -C /work commit -F credited")
+        assert denied_in("/", "git -C ~/work commit --file credited")
+        assert !denied_in("/work", "git commit -F clean")
+        assert !denied_in("/work", "git commit -F missing")
+        assert !denied_in("/work", "git commit -F")
+        assert !denied_in("/", "git commit -F /work")
+    }
+}

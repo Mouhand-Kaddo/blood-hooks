@@ -1,0 +1,254 @@
+namespace blood_hooks.stop
+
+priv const LONG_COMMAND_MS: i64 = 30_000
+priv const STILL_RUNNING: i64 = std.i64.MAX
+priv const TRANSCRIPT_CHUNK: u64 = 262_144
+
+/// What an agent's transcript says that session did to files.
+priv struct SessionWork {
+    edited: Set<str>,
+    commands: Vec<ShellCommand>,
+}
+
+/// A command and when it ran, in Unix milliseconds. Only one that ran long keeps its `text`.
+priv struct ShellCommand {
+    text: str,
+    started_ms: i64,
+    finished_ms: i64,
+}
+
+priv enum PendingCall {
+    Edit { path: str },
+    Shell { text: str, started_ms: i64, background: bool },
+}
+
+/// Returns `.None` when the transcript is missing or in a format this does not know.
+priv fn load_session_work(payload: std.json.Doc) -> Option<SessionWork> needs { std.sys.Fs } {
+    let transcript = blood_hooks.context_left.transcript_path(payload)?
+    let work = SessionWork { edited: Set.new(), commands: [] }
+    let recognised = read_transcript(mut work, transcript)
+    if payload.root().get("agent_id") is .None {
+        let session_dir = std.path.with_extension(transcript, "") ?? transcript.clone()
+        for subagent in subagent_transcripts(std.path.join(session_dir, "subagents")) {
+            if read_transcript(mut work, subagent) { recognised = true }
+        }
+    }
+    if !recognised { return .None }
+    let edited: Set<str> = Set.new()
+    for path in work.edited.items_view() { edited.insert(real_path(path) ?? path.clone()) }
+    .Some(SessionWork { edited, commands: work.commands })
+}
+
+priv fn session_changed(work: SessionWork, path: str, found: std.sys.Stat) -> bool {
+    if work.edited.contains(path) { return true }
+    let name = std.path.file_name_view(path) ?? ""
+    let written_ms = found.modified.ns / 1_000_000
+    let moved_ms = found.changed.ns / 1_000_000
+    for command in work.commands {
+        let running = ran_at(command, written_ms) || ran_at(command, moved_ms)
+        if running && (is_short(command.started_ms, command.finished_ms) || command.text.contains(name)) { return true }
+    }
+    false
+}
+
+priv fn ran_at(command: ShellCommand, at_ms: i64) -> bool { command.started_ms <= at_ms && at_ms <= command.finished_ms }
+
+priv fn is_short(started_ms: i64, finished_ms: i64) -> bool { finished_ms.saturating_sub(started_ms) <= LONG_COMMAND_MS }
+
+priv fn subagent_transcripts(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            for nested in subagent_transcripts(path) { found.push(nested.clone()) }
+        } else if std.path.extension_view(path) == .Some("jsonl") {
+            found.push(path)
+        }
+    }
+    found
+}
+
+priv struct TranscriptReader {
+    recognised: bool,
+    pending: Map<str, PendingCall>,
+}
+
+priv fn read_transcript(mut work: SessionWork, path: str) -> bool needs { std.sys.Fs } {
+    let entry = std.json.Doc.new()
+    let reader = TranscriptReader { recognised: false, pending: Map.new() }
+    let _ = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buffer = std.bytes.Bytes.with_capacity(TRANSCRIPT_CHUNK)
+        let searched: u64 = 0
+        while std.sys.Fs.read_some_max(fd, mut buffer, TRANSCRIPT_CHUNK)? > 0 {
+            let used = read_complete_lines(mut work, mut reader, mut entry, buffer, searched)
+            buffer.consume(used)
+            searched = buffer.len()
+        }
+        read_line(mut work, mut reader, mut entry, buffer)
+    }
+    for call in reader.pending.values_view() {
+        if call is .Shell { text, started_ms, .. } {
+            work.commands.push(ShellCommand { text: text.clone(), started_ms, finished_ms: STILL_RUNNING })
+        }
+    }
+    reader.recognised
+}
+
+/// Reads every line that ends in `bytes` and returns how many bytes those lines took.
+/// Bytes before `searched` are known to hold no line end.
+priv fn read_complete_lines(mut work: SessionWork, mut reader: TranscriptReader, mut entry: std.json.Doc, bytes: [u8], searched: u64) -> u64 {
+    let start: u64 = 0
+    let from = std.num.min(searched, bytes.len)
+    while from < bytes.len {
+        let end = std.bytes.find_byte(bytes, from, bytes.len, '\n')
+        if end >= bytes.len { break }
+        read_line(mut work, mut reader, mut entry, bytes[start..end])
+        start = end + 1
+        from = start
+    }
+    start
+}
+
+priv fn read_line(mut work: SessionWork, mut reader: TranscriptReader, mut entry: std.json.Doc, line: [u8]) {
+    if line.len == 0 || (reader.recognised && !may_change_files(line)) { return }
+    let parsed = try { entry.parse_bytes_into_with(line, .{ surrogates: .Reject })? }
+    if parsed is .Err(_) { return }
+    let fields = entry.root()
+    match text_at(fields, "type") ?? "" {
+        "assistant" | "user" => {
+            reader.recognised = true
+            read_claude_entry(mut work, mut reader.pending, fields)
+        },
+        "session_meta" => reader.recognised = true,
+        "event_msg" => {
+            reader.recognised = true
+            if fields.get("payload") is .Some(event) { read_codex_event(mut work, event) }
+        },
+        _ => {},
+    }
+}
+
+priv fn may_change_files(line: [u8]) -> bool {
+    let marks: [str; 3] = ["tool_use", "FileChange", "CommandExecution"]
+    for mark in marks {
+        if std.bytes.find(line, 0, line.len, mark) < line.len { return true }
+    }
+    false
+}
+
+priv fn read_claude_entry(mut work: SessionWork, mut pending: Map<str, PendingCall>, entry: std.json.DocNode) {
+    let .Some(at_ms) = utc_millis(text_at(entry, "timestamp") ?? "") else { return }
+    let .Some(message) = entry.get("message") else { return }
+    let .Some(content) = message.get("content") else { return }
+    let blocks = content.elems()
+    while blocks.next(content) is .Some(block) {
+        if text_at(block, "id") is .Some(id) {
+            if claude_call(block, at_ms) is .Some(call) {
+                pending.insert(id, call)
+                continue
+            }
+        }
+        let .Some(id) = text_at(block, "tool_use_id") else { continue }
+        match pending.remove(id) {
+            .Some(.Edit { path }) => if !is_true(block, "is_error") { work.edited.insert(path) },
+            .Some(.Shell { text, started_ms, background }) => {
+                let finished_ms = if background { STILL_RUNNING } else { at_ms }
+                push_command(mut work, text, started_ms, finished_ms)
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn push_command(mut work: SessionWork, text: str, started_ms: i64, finished_ms: i64) {
+    work.commands.push(ShellCommand { text: if is_short(started_ms, finished_ms) { "" } else { text.clone() }, started_ms, finished_ms })
+}
+
+priv fn claude_call(block: std.json.DocNode, started_ms: i64) -> Option<PendingCall> {
+    if text_at(block, "type")? != "tool_use" { return .None }
+    let name = text_at(block, "name")
+    let input = block.get("input")?
+    if name? is "Edit" | "Write" | "MultiEdit" | "NotebookEdit" {
+        return .Some(.Edit { path: text_at(input, "file_path") ?? text_at(input, "notebook_path")? })
+    }
+    .Some(.Shell { text: text_at(input, "command")?, started_ms, background: is_true(input, "run_in_background") })
+}
+
+priv fn read_codex_event(mut work: SessionWork, event: std.json.DocNode) {
+    let .Some(item) = event.get("item") else { return }
+    match text_at(item, "type") ?? "" {
+        "FileChange" => {
+            if text_at(item, "status") != .Some("completed") { return }
+            let .Some(changes) = item.get("changes") else { return }
+            let fields = changes.fields()
+            while fields.next(changes) is .Some(change) {
+                work.edited.insert(text_at(change.value, "move_path") ?? change.key_str())
+            }
+        },
+        "CommandExecution" => {
+            let .Some(started_ms) = integer_at(event, "started_at_ms") else { return }
+            let .Some(finished_ms) = integer_at(event, "completed_at_ms") else { return }
+            let .Some(command) = item.get("command") else { return }
+            push_command(mut work, std.json.encode(command.to_value()), started_ms, finished_ms)
+        },
+        _ => {},
+    }
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> Option<str> { node.get(key)?.as_str() }
+
+priv fn integer_at(node: std.json.DocNode, key: str) -> Option<i64> { node.get(key)?.as_i64() }
+
+priv fn is_true(node: std.json.DocNode, key: str) -> bool {
+    if node.get(key) is .Some(value) { value.as_bool() == .Some(true) } else { false }
+}
+
+/// Unix milliseconds of an RFC 3339 time that ends in `Z`.
+priv fn utc_millis(timestamp: str) -> Option<i64> {
+    let bytes: [u8] = timestamp
+    let at: u64 = 0
+    let year = digits_before(bytes, mut at, '-')?
+    let month = digits_before(bytes, mut at, '-')?
+    let day = digits_before(bytes, mut at, 'T')?
+    let hour = digits_before(bytes, mut at, ':')?
+    let minute = digits_before(bytes, mut at, ':')?
+    let fraction_at = std.bytes.find_byte(bytes, at, bytes.len, '.')
+    let second = digits_before(bytes, mut at, if fraction_at < bytes.len { '.' } else { 'Z' })?
+    let millis: i64 = 0
+    if fraction_at < bytes.len {
+        if bytes[bytes.len - 1] != 'Z' { return .None }
+        for place in 0..3 {
+            let digit_at = at + place
+            millis *= 10
+            if digit_at < bytes.len - 1 {
+                let next = digit(bytes[digit_at])?
+                millis += next
+            }
+        }
+    } else if at != bytes.len { return .None }
+
+    let years_from_march = if month > 2 { year } else { year - 1 }
+    let months_from_march = (month + 9) % 12
+    let leap_days = years_from_march / 4 - years_from_march / 100 + years_from_march / 400
+    let days = 365 * years_from_march + leap_days + (153 * months_from_march + 2) / 5 + day - 1 - 719_468
+    .Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 + millis)
+}
+
+/// Reads up to four digits and the `mark` after them, moving `at` past both.
+priv fn digits_before(bytes: [u8], mut at: u64, mark: u8) -> Option<i64> {
+    let start = at
+    let value: i64 = 0
+    while at < bytes.len && bytes[at] != mark {
+        if at - start == 4 { return .None }
+        let next = digit(bytes[at])?
+        value = value * 10 + next
+        at += 1
+    }
+    if at == start || at >= bytes.len { return .None }
+    at += 1
+    .Some(value)
+}
+
+priv fn digit(byte: u8) -> Option<i64> { if byte >= '0' && byte <= '9' { .Some((byte - '0').to_i64()) } else { .None } }

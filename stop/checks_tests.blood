@@ -1,0 +1,29 @@
+namespace blood_hooks.stop
+
+test "reads the cargo edition past comments and similar keys" {
+    let manifest = "[package]\n# edition-notes\nedition-notes = \"foo\"\nedition = \"2024\" # latest\n"
+    assert parse_edition(manifest) == .Some("2024")
+    assert parse_edition("edition.workspace = true\n") == .None
+    assert parse_edition("edition = \"3000\"\nedition =") == .None
+}
+
+test "finds a nested cargo manifest when the root has none" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("blood-hooks-nested")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all(dir.join("services/api/src"))?
+        std.sys.write_text(dir.join("services/api/Cargo.toml"), "[package]\nname = \"api\"\nedition = \"2024\"\n")?
+        assert has_cargo_manifest(root, "services/api/src/main.rs")
+        assert cargo_edition(root, "services/api/src/main.rs") == .Some("2024")
+        assert !has_cargo_manifest(root, "misc/stray.rs")
+        assert !has_cargo_manifest(root, "stray.rs")
+    }
+}
+
+test "vets each go package once" {
+    let packages = go_packages(["main.go", "api/b.go", "api/a.go"])
+    assert packages.len() == 2
+    assert packages[0] == "./"
+    assert packages[1] == "./api"
+}

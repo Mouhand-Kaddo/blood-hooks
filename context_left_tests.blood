@@ -1,0 +1,88 @@
+namespace blood_hooks.context_left
+
+priv fn reply(input: u64, cached: u64, output: u64) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":$input,\"cache_read_input_tokens\":$cached,\"cache_creation_input_tokens\":1000,\"output_tokens\":$output}}}"
+}
+
+priv const BOUNDARY: str = "{\"type\":\"system\",\"subtype\":\"compact_boundary\"}"
+
+test "counts the latest reply and skips synthetic or cut lines" {
+    let transcript = std.text.join([
+        "cut off\"usage\"}",
+        reply(2, 40000, 500),
+        reply(2, 60000, 700),
+        "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":0}}}",
+        "{\"type\":\"user\"}",
+    ], "\n")
+    assert latest_usage(std.bytes.of_str(transcript)) == .Tokens { used: 61702 }
+    assert latest_usage([]) == .Missing
+}
+
+test "ignores usage from before a compaction" {
+    let compacted = "${reply(2, 480000, 500)}\n$BOUNDARY"
+    assert latest_usage(std.bytes.of_str(compacted)) == .ClearedByCompaction
+    let resumed = "$compacted\n${reply(2, 30000, 0)}\n"
+    assert latest_usage(std.bytes.of_str(resumed)) == .Tokens { used: 31002 }
+}
+
+priv fn used_with_trailing(bytes: u64) -> Option<u64> fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/session.jsonl", "${reply(2, 60000, 700)}\n${std.text.repeat("é", bytes / 2)}\n")?
+        used_tokens("/session.jsonl")
+    }
+}
+
+test "looks further back only as far as the limit" {
+    assert used_with_trailing(10)? == .Some(61702)
+    assert used_with_trailing(FIRST_TAIL_BYTES + 1)? == .Some(61702)
+    assert used_with_trailing(LARGEST_TAIL_BYTES / 2)? == .Some(61702)
+    assert used_with_trailing(LARGEST_TAIL_BYTES + 2)? == .None
+}
+
+test "counts down to whichever limit comes first" {
+    assert describe(61702, 1000000, .Some(500000)) == "Context: about 62k of 500k tokens used, 438k left before auto-compaction."
+    assert describe(61702, 200000, .Some(500000)) == "Context: about 62k of 200k tokens used, 138k left in the context window."
+    assert describe(510000, 1000000, .Some(500000)).contains(" 0k left")
+}
+
+test "prefers the window saved for the model" {
+    let settings = std.json.Doc.parse(r#"{"autoCompactWindow":500000,"modelSettings":{"claude-opus-5-6":{"autoCompactWindow":300000}}}"#)?
+    assert window_from_settings(settings, "claude-opus-5-6") == .Some(300000)
+    assert window_from_settings(settings, "claude-sonnet-5-6") == .Some(500000)
+    assert window_from_settings(std.json.Doc.new(), "x") == .None
+}
+
+test "reads window sizes the way Claude Code does" {
+    assert parse_window("200k") == .Some(200000)
+    assert parse_window("1M") == .Some(1000000)
+    assert parse_window("200") == .Some(100000)
+    assert parse_window("auto") == .None
+    assert parse_window("") == .None
+}
+
+test "subagents are measured from their own transcript" {
+    let main = std.json.Doc.parse(r#"{"transcript_path":"/p/session.jsonl"}"#)?
+    assert transcript_path(main) == .Some("/p/session.jsonl")
+    let subagent = std.json.Doc.parse(r#"{"transcript_path":"/p/session.jsonl","agent_id":"a1"}"#)?
+    assert transcript_path(subagent) == .Some("/p/session/subagents/agent-a1.jsonl")
+}
+
+test "reports what is left as extra context" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("/s.jsonl", reply(2, 60000, 700))?
+        std.sys.Env.Test.set("HOME", "/home/a")
+        std.sys.Fs.make_dir_all("/home/a/.claude")?
+        std.sys.write_text("/home/a/.claude/settings.json", "{\"autoCompactWindow\":150000}")?
+        std.sys.Stdio.Capture.feed_text(r#"{"transcript_path":"/s.jsonl","context_window":{"context_window_size":200000}}"#)
+        assert run() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"hookSpecificOutput\":{\"additionalContext\":\"Context: about 62k of 150k tokens used, 88k left before auto-compaction.\",\"hookEventName\":\"PostToolBatch\"}}\n"
+    }
+}
+
+test "says nothing when the payload tells it nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("not json")
+        assert run() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

@@ -1,9 +1,110 @@
 namespace blood_hooks
 
+priv const BLOCKED: u8 = 2
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, blood_hooks.host.Owner.Live } {
-        let rules = try { blood_hooks.safety.Rules.load(.None)? } catch { e => { std.sys.Stdio.eprintln("blood-hooks: ${e.message}"); return 2 } }
-        let _ = blood_hooks.stop.run(.None, rules)
-        blood_hooks.issues.run(std.os.args())
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, blood_hooks.host.Owner.Live, blood_hooks.host.OwnerCalls } {
+        run(std.os.args())
     }
+}
+
+priv struct Options {
+    priv agent: Option<blood_hooks.event.Agent>,
+    priv config: Option<str>,
+    /// Where the subcommand stands in the arguments.
+    priv subcommand: u64,
+}
+
+@derive(Show)
+priv struct BadUsage { priv message: str }
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } {
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_usage()
+        return 0
+    }
+    let options = try { read_options(args)? } catch { BadUsage { message } => return refuse(message) }
+    if options.subcommand >= args.len() {
+        print_usage()
+        return BLOCKED
+    }
+    match args[options.subcommand] {
+        "pre-tool" => {
+            let rules = try { blood_hooks.safety.Rules.load(options.config)? } catch {
+                blood_hooks.safety.BadRules { message } => return refuse(message)
+            }
+            pre_tool(options.agent, rules)
+        }
+        "stop-check" => {
+            let rules = try { blood_hooks.safety.Rules.load(options.config)? } catch {
+                blood_hooks.safety.BadRules { message } => return refuse(message)
+            }
+            blood_hooks.stop.run(options.agent, rules)
+        }
+        "context-left" => blood_hooks.context_left.run(),
+        "issue" => blood_hooks.issues.run(args[options.subcommand + 1..args.len()]),
+        "statusline" => blood_hooks.statusline.run(),
+        other => {
+            std.sys.Stdio.eprintln("blood-hooks: unknown subcommand '$other'")
+            print_usage()
+            BLOCKED
+        }
+    }
+}
+
+priv fn read_options(args: [str]) -> Options fails { BadUsage } {
+    let options = Options { agent: .None, config: .None, subcommand: 0 }
+    while options.subcommand < args.len() {
+        let value = options.subcommand + 1
+        match args[options.subcommand] {
+            "--agent" => {
+                if value >= args.len() { fail BadUsage { message: "--agent requires a value" } }
+                if args[value] != "auto" {
+                    options.agent = blood_hooks.event.Agent.from_flag(args[value])
+                    if options.agent is .None {
+                        fail BadUsage { message: "unknown agent '${args[value]}' (use auto|claude|agy|codex|opencode|pi)" }
+                    }
+                }
+            }
+            "--config" => {
+                if value >= args.len() { fail BadUsage { message: "--config requires a path" } }
+                options.config = .Some(args[value].clone())
+            }
+            _ => break,
+        }
+        options.subcommand += 2
+    }
+    options
+}
+
+/// Input that cannot be read is denied, never let through.
+priv fn pre_tool(agent: Option<blood_hooks.event.Agent>, rules: blood_hooks.safety.Rules) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, blood_hooks.host.Owner } {
+    try {
+        let payload = blood_hooks.event.read_payload()?
+        let event = blood_hooks.event.normalize(agent, "PreToolUse", payload)
+        answer(event, decide(event, rules), rules)
+    } catch {
+        blood_hooks.event.BadPayload { message } => {
+            let event = blood_hooks.event.normalize(agent, "PreToolUse", std.json.Doc.new())
+            answer(event, .Deny { reason: message.clone() }, rules)
+        }
+    }
+}
+
+priv fn decide(event: blood_hooks.event.Event, rules: blood_hooks.safety.Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
+    blood_hooks.wait.check(event) ?? blood_hooks.commit_credit.check(event) ?? blood_hooks.safety.evaluate(event, rules)
+}
+
+priv fn answer(event: blood_hooks.event.Event, decision: blood_hooks.event.Decision, rules: blood_hooks.safety.Rules) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, blood_hooks.host.Owner } {
+    blood_hooks.safety.record_decision(event, decision, rules)
+    blood_hooks.event.emit(event, decision, rules.ask_allows())
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-hooks: $message")
+    BLOCKED
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-hooks v0.1.0 — cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi)\n\nUSAGE:\nblood-hooks [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\nblood-hooks [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\nblood-hooks context-left\nblood-hooks issue add|list|show|close\nblood-hooks statusline\n")
 }

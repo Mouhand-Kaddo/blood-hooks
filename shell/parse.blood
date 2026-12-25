@@ -10,7 +10,328 @@ pub struct Pipeline { pub commands: Vec<Command> }
 
 pub struct Parsed { pub pipelines: Vec<Pipeline>, pub depth_exceeded: bool }
 
-pub fn parse(input: str) -> Vec<Pipeline> { [] }
+priv const DEEPEST_NESTING: u8 = 4
+
+pub fn parse(input: str) -> Vec<Pipeline> {
+    let parsed = parse_nested(input, 0)
+    move parsed.pipelines
+}
 
 /// Parses text found `depth` levels inside another command, refusing to go too deep.
-pub fn parse_nested(input: str, depth: u8) -> Parsed { Parsed { pipelines: [], depth_exceeded: false } }
+pub fn parse_nested(input: str, depth: u8) -> Parsed {
+    if depth > DEEPEST_NESTING { return Parsed { pipelines: [], depth_exceeded: true } }
+    if !input.contains("<<") { return parse_masked(input, depth) }
+    let masked = mask_heredocs(input)
+    let parsed = parse_masked(masked.text, depth)
+    if masked.depth_exceeded { parsed.depth_exceeded = true }
+    for substitution in masked.substitutions {
+        parsed.absorb(parse_nested(substitution, depth + 1))
+    }
+    parsed
+}
+
+priv fn Parsed.absorb(mut parsed: Parsed, move nested: Parsed) {
+    let Parsed { pipelines, depth_exceeded } = move nested
+    parsed.pipelines.append_move(move pipelines)
+    if depth_exceeded { parsed.depth_exceeded = true }
+}
+
+/// What the next finished word is, given the redirect operator before it.
+@derive(Copy, Eq)
+priv enum WordRole { Token, WriteTarget, ReadTarget, Discarded }
+
+/// Pipelines under construction. A substitution's own pipelines come before the one holding it.
+priv struct Assembly {
+    parsed: Parsed,
+    commands: Vec<Command>,
+    command: Command,
+    word: str,
+    has_word: bool,
+    role: WordRole,
+    awaits_pipe_target: bool,
+    depth: u8,
+}
+
+priv fn empty_command() -> Command { Command { tokens: [], redirects: [], read_redirects: [] } }
+
+priv fn Assembly.push_text(mut assembly: Assembly, text: str) {
+    assembly.word.push(text)
+    assembly.has_word = true
+}
+
+priv fn Assembly.finish_word(mut assembly: Assembly) {
+    if !assembly.has_word { return }
+    let word = std.mem.take(mut assembly.word)
+    assembly.has_word = false
+    match assembly.role {
+        .Token => { assembly.command.tokens.push(move word) }
+        .WriteTarget => { assembly.command.redirects.push(move word) }
+        .ReadTarget => { assembly.command.read_redirects.push(move word) }
+        .Discarded => {}
+    }
+    assembly.role = .Token
+}
+
+/// Ends the word before `>` or `<`, dropping it when it is only a file descriptor number.
+priv fn Assembly.finish_word_before_redirect(mut assembly: Assembly) {
+    if assembly.has_word && is_all_digits(assembly.word) {
+        assembly.word.clear()
+        assembly.has_word = false
+    } else {
+        assembly.finish_word()
+    }
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    for byte in bytes {
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}
+
+priv fn Assembly.finish_command(mut assembly: Assembly) {
+    assembly.role = .Token
+    let is_empty = assembly.command.tokens.is_empty() && assembly.command.redirects.is_empty() && assembly.command.read_redirects.is_empty()
+    if !is_empty { assembly.commands.push(std.mem.replace(mut assembly.command, empty_command())) }
+}
+
+priv fn Assembly.finish_pipeline(mut assembly: Assembly) {
+    assembly.finish_command()
+    if !assembly.commands.is_empty() {
+        assembly.parsed.pipelines.push(Pipeline { commands: std.mem.take(mut assembly.commands) })
+    }
+}
+
+/// Takes the substitution opening at `at` into the word, returning where it ends unless it never does.
+priv fn Assembly.take_substitution(mut assembly: Assembly, text: str, at: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let is_arithmetic = bytes[at] == '$' && byte_is(bytes, at + 2, '(')
+    let body_start = if is_arithmetic { at + 3 } else { at + 2 }
+    let found = if is_arithmetic { scan_arith_subst(text, body_start) } else { scan_cmd_subst(text, body_start) }
+    let .Some(span) = found else {
+        assembly.parsed.depth_exceeded = true
+        return .None
+    }
+    let body: view str = text[span.start..span.end]
+    let nested = parse_masked(body, assembly.depth + 1)
+    assembly.parsed.absorb(move nested)
+    assembly.push_text(text[at..body_start])
+    assembly.push_text(body)
+    assembly.push_text(if is_arithmetic { "))" } else { ")" })
+    .Some(span.next)
+}
+
+/// Takes the backtick substitution opening at `at` into the word and returns where to go on.
+priv fn Assembly.take_backticks(mut assembly: Assembly, text: str, at: u64, in_double: bool) -> u64 {
+    let .Some(span) = scan_backtick_subst(text, at + 1) else { return at + 1 }
+    let body: view str = text[span.start..span.end]
+    let script = unescape_backtick(body, in_double)
+    let nested = parse_nested(script, assembly.depth + 1)
+    assembly.parsed.absorb(move nested)
+    assembly.push_text("`")
+    assembly.push_text(body)
+    assembly.push_text("`")
+    span.next
+}
+
+/// Takes a double-quoted string whose text starts at `start`, returning where it ends unless a substitution in it never does.
+priv fn Assembly.take_double_quoted(mut assembly: Assembly, text: str, start: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let at = start
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == '"' { return .Some(at + 1) }
+        if byte == '\\' && at + 1 < bytes.len() {
+            let escaped = bytes[at + 1]
+            if escaped == '"' || escaped == '\\' || escaped == '$' || escaped == '`' || escaped == '\n' {
+                assembly.push_text(text[at + 1..at + 2])
+                at += 2
+            } else {
+                assembly.push_text("\\")
+                at += 1
+            }
+        } else if byte == '$' && byte_is(bytes, at + 1, '(') {
+            let .Some(next) = assembly.take_substitution(text, at) else { return .None }
+            at = next
+        } else if byte == '`' {
+            at = assembly.take_backticks(text, at, true)
+        } else {
+            let end = at + 1
+            while end < bytes.len() && !is_special_in_double(bytes[end]) { end += 1 }
+            assembly.push_text(text[at..end])
+            at = end
+        }
+    }
+    .Some(at)
+}
+
+priv fn is_special_in_double(byte: u8) -> bool { byte == '"' || byte == '\\' || byte == '$' || byte == '`' }
+
+/// Whether an unquoted byte can end a run of plain text. `#` only matters where no word has begun.
+priv fn is_special_unquoted(byte: u8) -> bool {
+    match byte {
+        ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '\\' | '$' | '`' => true,
+        ';' | '(' | ')' | '&' | '|' | '<' | '>' => true,
+        _ => false,
+    }
+}
+
+/// Reads the redirect operator at `at`, returning where its target begins.
+priv fn Assembly.take_redirect(mut assembly: Assembly, bytes: [u8], at: u64) -> u64 {
+    assembly.finish_word_before_redirect()
+    let next = at + 1
+    if bytes[at] == '>' {
+        assembly.role = .WriteTarget
+        if byte_is(bytes, next, '&') {
+            let end = skip_descriptor(bytes, next + 1)
+            if end == next + 1 || !ends_descriptor(bytes, end) { return next + 1 }
+            assembly.role = .Token
+            return end
+        }
+        return if byte_is(bytes, next, '>') || byte_is(bytes, next, '|') { next + 1 } else { next }
+    }
+    if byte_is(bytes, next, '<') {
+        assembly.role = .Discarded
+        return if byte_is(bytes, next + 1, '<') || byte_is(bytes, next + 1, '-') { next + 2 } else { next + 1 }
+    }
+    if byte_is(bytes, next, '>') {
+        assembly.role = .WriteTarget
+        return next + 1
+    }
+    if byte_is(bytes, next, '&') {
+        assembly.role = .Token
+        return skip_descriptor(bytes, next + 1)
+    }
+    assembly.role = .ReadTarget
+    next
+}
+
+priv fn skip_descriptor(bytes: [u8], start: u64) -> u64 {
+    let at = start
+    while at < bytes.len() && ((bytes[at] >= '0' && bytes[at] <= '9') || bytes[at] == '-') { at += 1 }
+    at
+}
+
+priv fn ends_descriptor(bytes: [u8], at: u64) -> bool {
+    if at >= bytes.len() { return true }
+    match bytes[at] {
+        ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | ')' => true,
+        _ => false,
+    }
+}
+
+/// Parses text whose heredoc bodies are already blanked out.
+priv fn parse_masked(text: str, depth: u8) -> Parsed {
+    if depth > DEEPEST_NESTING { return Parsed { pipelines: [], depth_exceeded: true } }
+    let assembly = Assembly {
+        parsed: Parsed { pipelines: [], depth_exceeded: false },
+        commands: [],
+        command: empty_command(),
+        word: "",
+        has_word: false,
+        role: .Token,
+        awaits_pipe_target: false,
+        depth,
+    }
+    assembly.take_all(text)
+    assembly.finish_word()
+    assembly.finish_pipeline()
+    move assembly.parsed
+}
+
+priv fn Assembly.take_all(mut assembly: Assembly, text: str) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        match byte {
+            ' ' | '\t' | '\r' => {
+                assembly.finish_word()
+                at += 1
+            }
+            '\n' => {
+                assembly.finish_word()
+                if !assembly.awaits_pipe_target { assembly.finish_pipeline() }
+                at += 1
+            }
+            ';' | '(' | ')' => {
+                assembly.finish_word()
+                assembly.awaits_pipe_target = false
+                assembly.finish_pipeline()
+                at += 1
+            }
+            '#' if !assembly.has_word => { at = std.bytes.find_byte(bytes, at, bytes.len(), '\n') }
+            '\\' => {
+                if byte_is(bytes, at + 1, '\n') {
+                    at += 2
+                } else if at + 1 < bytes.len() {
+                    let end = at + 2
+                    while end < bytes.len() && !is_special_unquoted(bytes[end]) { end += 1 }
+                    assembly.push_text(text[at + 1..end])
+                    assembly.awaits_pipe_target = false
+                    at = end
+                } else {
+                    at += 1
+                }
+            }
+            '\'' => {
+                let end = std.bytes.find_byte(bytes, at + 1, bytes.len(), '\'')
+                assembly.push_text(text[at + 1..end])
+                assembly.awaits_pipe_target = false
+                at = end + 1
+            }
+            '"' => {
+                assembly.has_word = true
+                assembly.awaits_pipe_target = false
+                let .Some(next) = assembly.take_double_quoted(text, at + 1) else { return }
+                at = next
+            }
+            '`' => {
+                assembly.awaits_pipe_target = false
+                at = assembly.take_backticks(text, at, false)
+            }
+            '$' if byte_is(bytes, at + 1, '\'') => {
+                let decoded = decode_ansi_c(text, at + 2)
+                assembly.push_text(decoded.text)
+                assembly.awaits_pipe_target = false
+                at = decoded.next
+            }
+            '$' | '<' | '>' if byte_is(bytes, at + 1, '(') => {
+                assembly.awaits_pipe_target = false
+                let .Some(next) = assembly.take_substitution(text, at) else { return }
+                at = next
+            }
+            '<' | '>' => {
+                assembly.awaits_pipe_target = false
+                at = assembly.take_redirect(bytes, at)
+            }
+            '&' if byte_is(bytes, at + 1, '>') => {
+                assembly.finish_word()
+                assembly.role = .WriteTarget
+                assembly.awaits_pipe_target = false
+                at += if byte_is(bytes, at + 2, '>') { 3 } else { 2 }
+            }
+            '&' => {
+                assembly.finish_word()
+                assembly.awaits_pipe_target = false
+                assembly.finish_pipeline()
+                at += if byte_is(bytes, at + 1, '&') { 2 } else { 1 }
+            }
+            '|' => {
+                assembly.finish_word()
+                let is_or = byte_is(bytes, at + 1, '|')
+                if is_or { assembly.finish_pipeline() } else { assembly.finish_command() }
+                assembly.awaits_pipe_target = !is_or
+                at += if is_or || byte_is(bytes, at + 1, '&') { 2 } else { 1 }
+            }
+            _ => {
+                let end = at + 1
+                while end < bytes.len() && !is_special_unquoted(bytes[end]) { end += 1 }
+                assembly.push_text(text[at..end])
+                assembly.awaits_pipe_target = false
+                at = end
+            }
+        }
+    }
+}

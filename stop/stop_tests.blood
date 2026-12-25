@@ -1,0 +1,54 @@
+namespace blood_hooks.stop
+
+test "untracked dependency and build folders are not checked" {
+    let skipped: Vec<str> = [
+        "bridge/node_modules/@types/node/events.d.ts",
+        ".venv/lib/python3.15/site-packages/x.py",
+        "target/debug/build/out.rs",
+        "ui/dist/app.js",
+    ]
+    for path in skipped { assert is_dependency_or_build_path(path) }
+    let checked: Vec<str> = ["src/builder.rs", "app/distance.py", "ui/src/node_modules_shim.ts"]
+    for path in checked { assert !is_dependency_or_build_path(path) }
+}
+
+priv fn scope_of(text: str) -> Option<Scope> fails { Problem, std.json.Bad } {
+    let payload = std.json.Doc.parse(text)?
+    read_scope(payload.root())?
+}
+
+test "reads the launcher scope under both names and prefers the new one" {
+    assert scope_of("{}")?.is_none()
+    let .Some(old) = scope_of("{\"agent_hook\":{\"owned_files\":[\"a.py\"]}}")? else { assert false; return }
+    assert old.owned_files.contains("a.py")
+    assert !old.isolated
+    let .Some(new) = scope_of("{\"agent_hook\":{\"owned_files\":[]},\"blood_hooks\":{\"isolated\":true,\"owned_files\":[\"b.py\"]}}")? else { assert false; return }
+    assert new.owned_files.contains("b.py")
+    assert new.isolated
+}
+
+test "refuses a scope it does not fully understand" {
+    let broken: Vec<str> = [
+        "{\"agent_hook\":{\"isolated\":true}}",
+        "{\"agent_hook\":{\"owned_files\":[1]}}",
+        "{\"agent_hook\":{\"owned_files\":[],\"extra\":1}}",
+        "{\"agent_hook\":{\"owned_files\":[],\"isolated\":null}}",
+        "{\"agent_hook\":null}",
+        "{\"blood_hooks\":[]}",
+    ]
+    for text in broken {
+        assert (try { scope_of(text)?.is_some() } catch { Problem { message } => message == "Invalid blood_hooks scope", std.json.Bad { .. } => false })
+    }
+}
+
+test "a long report is cut at whole lines and characters" {
+    assert block_reason(["one"]).ends_with("\n\none")
+    let lines: Vec<str> = []
+    for n in 0..100 { lines.push("line $n") }
+    let by_lines = block_reason(lines)
+    assert by_lines.ends_with("line 79\n…")
+    let wide = "é"
+    for _ in 0..13 { wide.push(wide.clone()) }
+    let by_characters = excerpt(wide)
+    assert by_characters.len() == 12000
+}

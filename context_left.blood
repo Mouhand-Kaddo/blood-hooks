@@ -1,5 +1,153 @@
 namespace blood_hooks.context_left
 
-pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { 0 }
+priv const FIRST_TAIL_BYTES: u64 = 65536
+priv const LARGEST_TAIL_BYTES: u64 = 4194304
+priv const TAIL_GROWTH: u64 = 4
+priv const SMALLEST_COMPACTION_WINDOW: u64 = 100000
 
-pub fn transcript_path(payload: std.json.Doc) -> Option<str> needs { std.sys.Fs, std.sys.Env } { .None }
+/// Tells Claude how much context it has left after each batch of tool calls.
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let payload = blood_hooks.event.read_payload() ?? std.json.Doc.new()
+    if report(payload) is .Some(text) {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"hookSpecificOutput\":{\"additionalContext\":")
+        std.json.push_str(mut out, text)
+        out.push_str(",\"hookEventName\":\"PostToolBatch\"}}\n")
+        try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+pub fn transcript_path(payload: std.json.Doc) -> Option<str> {
+    let session = payload.root().get("transcript_path")?.as_str()?
+    let .Some(agent_id) = payload.root().get("agent_id") else { return .Some(move session) }
+    let .Some(id) = agent_id.as_str() else { return .Some(move session) }
+    let folder = std.path.with_extension(session, "") ?? ""
+    let file = std.path.join("subagents", "agent-$id.jsonl")
+    .Some(std.path.join(folder, file))
+}
+
+priv fn report(payload: std.json.Doc) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let model_window = payload.root().get("context_window")?.get("context_window_size")?.as_u64()?
+    let used = used_tokens(transcript_path(payload)?)?
+    .Some(describe(used, model_window, compaction_window(payload)))
+}
+
+@overflow(wrap)
+priv fn describe(used: u64, model_window: u64, compaction_window: Option<u64>) -> str {
+    let compacts_at = compaction_window ?? model_window
+    let compacts_first = compacts_at < model_window
+    let limit = if compacts_first { compacts_at } else { model_window }
+    let end = if compacts_first { "before auto-compaction" } else { "in the context window" }
+    let left = if used < limit { limit - used } else { 0 }
+    "Context: about ${thousands(used)} of ${thousands(limit)} tokens used, ${thousands(left)} left $end."
+}
+
+@overflow(wrap)
+priv fn thousands(tokens: u64) -> str { "${(tokens + 500) / 1000}k" }
+
+priv fn used_tokens(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let length = std.sys.Fs.size(fd)?
+        let tail_bytes = FIRST_TAIL_BYTES
+        let tail = std.bytes.Bytes.new()
+        while true {
+            tail.clear()
+            let start = if length > tail_bytes { length - tail_bytes } else { 0 }
+            let _ = std.sys.Fs.read_at(fd, start, length - start, mut tail)?
+            match latest_usage(tail) {
+                .Tokens { used } => return .Some(used),
+                .ClearedByCompaction => return .None,
+                .Missing => if tail_bytes >= std.num.min(length, LARGEST_TAIL_BYTES) { return .None },
+            }
+            tail_bytes *= TAIL_GROWTH
+        }
+        .None
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+@derive(Copy, Eq, Show)
+priv enum LatestUsage { Tokens { used: u64 }, ClearedByCompaction, Missing }
+
+priv fn latest_usage(transcript: [u8]) -> LatestUsage {
+    let end = transcript.len()
+    while end > 0 {
+        let start = if std.bytes.rfind_byte(transcript[0..end], '\n') is .Some(newline) { newline + 1 } else { 0 }
+        let usage = line_usage(transcript[start..end])
+        if !(usage is .Missing) { return usage }
+        if start == 0 { break }
+        end = start - 1
+    }
+    .Missing
+}
+
+priv fn line_usage(line: [u8]) -> LatestUsage {
+    if !holds(line, "\"usage\"") && !holds(line, "\"compact_boundary\"") { return .Missing }
+    let text = std.text.from_utf8_lossy(line)
+    let entry = std.json.Doc.parse(text) ?? std.json.Doc.new()
+    if field_is(entry, "subtype", "compact_boundary") { return .ClearedByCompaction }
+    if !field_is(entry, "type", "assistant") { return .Missing }
+    let .Some(message) = entry.root().get("message") else { return .Missing }
+    let .Some(usage) = message.get("usage") else { return .Missing }
+    let used = sum_tokens(usage)
+    if used > 0 { .Tokens { used } } else { .Missing }
+}
+
+priv fn holds(line: [u8], needle: str) -> bool {
+    std.bytes.find(line, 0, line.len(), needle) < line.len()
+}
+
+priv fn field_is(entry: std.json.Doc, key: str, wanted: str) -> bool {
+    let .Some(field) = entry.root().get(key) else { return false }
+    field.as_str() == .Some(wanted.clone())
+}
+
+@overflow(wrap)
+priv fn sum_tokens(usage: std.json.DocNode) -> u64 {
+    let total: u64 = 0
+    for key in ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] {
+        if usage.get(key) is .Some(count) { total += count.as_u64() ?? 0 }
+    }
+    total
+}
+
+priv fn compaction_window(payload: std.json.Doc) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("CLAUDE_CODE_AUTO_COMPACT_WINDOW") is .Some(size) {
+        if parse_window(size) is .Some(window) { return .Some(window) }
+    }
+    let model = if payload.root().get("model") is .Some(name) { name.as_str() ?? "" } else { "" }
+    let settings_text = read_settings()?
+    let settings = std.json.Doc.parse_bytes(settings_text) ?? std.json.Doc.new()
+    window_from_settings(settings, model)
+}
+
+priv fn read_settings() -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
+    let folder = match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
+        .Some(dir) => dir,
+        .None => std.path.join(std.sys.Env.var("HOME")?, ".claude"),
+    }
+    let path = std.path.join(folder, "settings.json")
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn window_from_settings(settings: std.json.Doc, model: str) -> Option<u64> {
+    if settings.root().get("modelSettings") is .Some(models) {
+        if models.get(model) is .Some(saved) {
+            if window_of(saved) is .Some(window) { return .Some(window) }
+        }
+    }
+    window_of(settings.root())
+}
+
+priv fn window_of(node: std.json.DocNode) -> Option<u64> { node.get("autoCompactWindow")?.as_u64() }
+
+@overflow(wrap)
+priv fn parse_window(size: str) -> Option<u64> {
+    let text = std.text.ascii_lower_str(std.text.trim(size))
+    let unit: u64 = if text.ends_with("k") { 1000 } else if text.ends_with("m") { 1000000 } else { 1 }
+    let digits = if unit == 1 { text.len() } else { text.len() - 1 }
+    let count = try { std.num.parse_u64(text[0..digits])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(std.num.max(count * unit, SMALLEST_COMPACTION_WINDOW))
+}

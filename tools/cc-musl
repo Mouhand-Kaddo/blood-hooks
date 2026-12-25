@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+for argument in "$@"; do
+    case "$argument" in
+        -c | -E | -S | -shared | --version | -v | -dumpmachine | -print*) exec clang "$@" ;;
+    esac
+done
+
+musl="$(dirname "$(readlink -f "$0")")/../.toolchain/musl/usr/lib/musl/lib"
+runtime="$(clang -print-libgcc-file-name)"
+[ -f "$runtime" ] || runtime="$(gcc -print-libgcc-file-name)"
+
+exec clang -static -nostdlib -nostartfiles "-L$musl" \
+    "$musl/crt1.o" "$musl/crti.o" "$@" \
+    -Wl,--start-group -lc "$runtime" -Wl,--end-group "$musl/crtn.o" \
+    -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,norelro

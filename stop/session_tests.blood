@@ -1,0 +1,84 @@
+namespace blood_hooks.stop
+
+test "utc timestamps become unix milliseconds" {
+    let cases: Vec<(str, i64)> = [
+        ("1970-01-01T00:00:00Z", 0),
+        ("2000-02-29T12:00:00.5Z", 951_825_600_500),
+        ("2026-12-25T05:48:38.797Z", 1_798_177_718_797),
+        ("2024-03-01T00:00:00.123456Z", 1_709_251_200_123),
+    ]
+    for (text, millis) in cases { assert utc_millis(text) == .Some(millis) }
+    let broken: Vec<str> = ["yesterday", "", "2024-03-01T00:00:00", "2024-03-01T00:00:00.5", "2024-03-01T00:00:00Zx", "99999-03-01T00:00:00Z", "2024-03-01T00:00:00.x1Z"]
+    for text in broken { assert utc_millis(text) == .None }
+}
+
+priv fn read_all(text: str) -> (SessionWork, bool, u64) {
+    let work = SessionWork { edited: Set.new(), commands: [] }
+    let reader = TranscriptReader { recognised: false, pending: Map.new() }
+    let entry = std.json.Doc.new()
+    let _ = read_complete_lines(mut work, mut reader, mut entry, "$text\n", 0)
+    let pending = reader.pending.len()
+    (work, reader.recognised, pending)
+}
+
+test "a claude edit counts once it succeeded" {
+    let (work, recognised, pending) = read_all("""
+{"type":"assistant","timestamp":"2024-03-01T00:00:00Z","message":{"content":[{"type":"tool_use","id":"1","name":"Edit","input":{"file_path":"/r/kept.py"}},{"type":"tool_use","id":"2","name":"Write","input":{"file_path":"/r/refused.py"}},{"type":"tool_use","id":"3","name":"Edit","input":{"file_path":"/r/open.py"}}]}}
+{"type":"user","timestamp":"2024-03-01T00:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"1"},{"type":"tool_result","tool_use_id":"2","is_error":true}]}}
+""")
+    assert recognised
+    assert pending == 1
+    assert work.edited.len() == 1
+    assert work.edited.contains("/r/kept.py")
+}
+
+test "only a long command keeps its text" {
+    let (work, _, _) = read_all("""
+{"type":"assistant","timestamp":"2024-03-01T00:00:00Z","message":{"content":[{"type":"tool_use","id":"1","name":"Bash","input":{"command":"quick a.py"}},{"type":"tool_use","id":"2","name":"Bash","input":{"command":"slow a.py"}},{"type":"tool_use","id":"3","name":"Bash","input":{"command":"serve a.py","run_in_background":true}}]}}
+{"type":"user","timestamp":"2024-03-01T00:00:30Z","message":{"content":[{"type":"tool_result","tool_use_id":"1"},{"type":"tool_result","tool_use_id":"3"}]}}
+{"type":"user","timestamp":"2024-03-01T00:01:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"2"}]}}
+""")
+    assert work.commands.len() == 3
+    assert work.commands[0].text == ""
+    assert work.commands[1].text == "serve a.py"
+    assert work.commands[1].finished_ms == STILL_RUNNING
+    assert work.commands[2].text == "slow a.py"
+}
+
+test "codex events name moved files and commands with extreme times" {
+    let (work, recognised, _) = read_all("""
+{"type":"event_msg","payload":{"item":{"type":"FileChange","status":"completed","changes":{"/r/a.py":{"move_path":"/r/b.py"},"/r/c.py":{"type":"update"}}}}}
+{"type":"event_msg","payload":{"item":{"type":"FileChange","status":"failed","changes":{"/r/d.py":{}}}}}
+{"type":"event_msg","payload":{"started_at_ms":-9223372036854775808,"completed_at_ms":9223372036854775807,"item":{"type":"CommandExecution","command":["bash","-lc","sed \\"x\\" ran.py"]}}}
+""")
+    assert recognised
+    assert work.edited.len() == 2
+    assert work.edited.contains("/r/b.py")
+    assert work.edited.contains("/r/c.py")
+    assert work.commands[0].text.contains("ran.py")
+}
+
+test "lines of any size and broken lines are survived" {
+    let filler = "x"
+    for _ in 0..12 { filler.push(filler.clone()) }
+    let (work, recognised, _) = read_all("not json\n\n[1]\n{\"type\":\"user\",\"message\":\"$filler\"}\n{\"type\":\"user\",\"message\":{\"content\":[{\"tool_use_id\":7}]}}\n{\"tool_use")
+    assert recognised
+    assert work.edited.is_empty()
+
+    let (_, unknown, _) = read_all("{\"step_index\": 1}\n")
+    assert !unknown
+}
+
+test "a transcript is read whole across chunks" {
+    provide { std.sys.MemFs } {
+        let filler = "x"
+        for _ in 0..19 { filler.push(filler.clone()) }
+        let edit = "{\"type\":\"assistant\",\"timestamp\":\"2024-03-01T00:00:00Z\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"Write\",\"input\":{\"content\":\"$filler\",\"file_path\":\"/r/a.py\"}}]}}\n"
+        let done = "{\"type\":\"user\",\"timestamp\":\"2024-03-01T00:00:01Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\"}]}}"
+        std.sys.write_text("/log.jsonl", "$edit$done")?
+        let work = SessionWork { edited: Set.new(), commands: [] }
+        assert read_transcript(mut work, "/log.jsonl")
+        assert work.edited.contains("/r/a.py")
+        assert !read_transcript(mut work, "/missing.jsonl")
+    }
+}

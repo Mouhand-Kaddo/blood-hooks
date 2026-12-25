@@ -1,0 +1,93 @@
+namespace blood_hooks.safety
+
+priv fn check_git(args: [str]) -> Option<blood_hooks.event.Decision> {
+    let .Some(at) = git_subcommand_index(args) else { return .None }
+    let subcommand = args[at]
+    let rest: [str] = args[at + 1..args.len()]
+    match subcommand {
+        "push" => check_push(rest),
+        "reset" => check_reset(rest),
+        "checkout" | "restore" | "switch" => check_checkout(subcommand, rest),
+        "clean" => check_clean(rest),
+        _ => .None,
+    }
+}
+
+priv fn check_reset(args: [str]) -> Option<blood_hooks.event.Decision> {
+    if !contains_word(args, "--hard") { return .None }
+    .Some(deny("git reset --hard discards uncommitted work and is blocked"))
+}
+
+priv fn check_clean(args: [str]) -> Option<blood_hooks.event.Decision> {
+    if !has_option(args, "--force", "f") || has_option(args, "--dry-run", "n") { return .None }
+    .Some(deny("git clean -f deletes untracked files permanently and is blocked"))
+}
+
+priv fn check_push(args: [str]) -> Option<blood_hooks.event.Decision> {
+    if deletes_main_branch(args) { return .Some(deny("git push that deletes main/master is blocked")) }
+    let is_forced = false
+    let targets_main = false
+    for arg in args {
+        if arg == "--force" || arg.starts_with("+") || (is_short_option(arg) && arg.contains("f")) { is_forced = true }
+        if pushes_to_main_branch(arg) { targets_main = true }
+    }
+    if !is_forced { return .None }
+    if targets_main { return .Some(deny("Force-pushing to main/master without --force-with-lease is blocked")) }
+    .Some(.Ask { reason: "git push --force requires confirmation (prefer --force-with-lease)" })
+}
+
+priv fn deletes_main_branch(args: [str]) -> bool {
+    let names_deleted = contains_word(args, "--delete") || contains_word(args, "-d")
+    for arg in args {
+        if arg.starts_with(":") {
+            if is_main_branch(arg[1..arg.len()]) { return true }
+        } else if names_deleted && is_main_branch(arg) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_main_branch(name: str) -> bool {
+    match name {
+        "main" | "master" | "refs/heads/main" | "refs/heads/master" => true,
+        _ => false,
+    }
+}
+
+/// Whether a refspec such as `main`, `+main` or `HEAD:refs/heads/main` updates a main branch.
+priv fn pushes_to_main_branch(refspec: str) -> bool {
+    let bytes: [u8] = refspec
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == '+' { start += 1 }
+    let destination = std.num.max(start, after_last(refspec, ':'))
+    is_main_branch(refspec[destination..bytes.len()])
+}
+
+priv fn check_checkout(subcommand: str, args: [str]) -> Option<blood_hooks.event.Decision> {
+    let options: [str] = args[0..options_end(args)]
+    let is_discarding = match subcommand {
+        "restore" => names_whole_tree(args) && (!has_option(options, "--staged", "S") || has_option(options, "--worktree", "W")),
+        "switch" => has_option(options, "--force", "f") || contains_word(options, "--discard-changes"),
+        _ => names_whole_tree(args) || has_option(options, "--force", "f"),
+    }
+    if !is_discarding { return .None }
+    .Some(deny("git $subcommand here discards all uncommitted work and is blocked; name the files to restore"))
+}
+
+/// The index of the `--` that ends the options, or the end of `args`.
+priv fn options_end(args: [str]) -> u64 {
+    let end: u64 = 0
+    while end < args.len() && args[end] != "--" { end += 1 }
+    end
+}
+
+priv fn names_whole_tree(args: [str]) -> bool {
+    for arg in args {
+        match arg {
+            "." | "./" | ":/" | ":/." | "*" => { return true }
+            _ => {}
+        }
+    }
+    false
+}

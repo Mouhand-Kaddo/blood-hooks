@@ -1,0 +1,71 @@
+namespace blood_hooks.event
+
+priv struct Answer { priv status: u8, priv out: str, priv err: str }
+
+priv fn answer_with(agent: Agent, tool_input: str, decision: Decision, ask_allows: bool) -> Answer fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let event = Event {
+            agent, event_name: "PreToolUse", tool_name: "Bash", tool_kind: .Shell, command: .Some("x"), file_paths: [], content: .None,
+            cwd: .None, session_id: .None, from_subagent: false, tool_input: tool_input.clone(),
+        }
+        let status = emit(event, decision, ask_allows)
+        Answer { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "Claude is told of refusals and stays silent on allow" {
+    let allowed = answer_with(.Claude, "{}", .Allow, false)?
+    assert allowed.status == 0
+    assert allowed.out == ""
+    let denied = answer_with(.Claude, "{}", .Deny { reason: "no \"x\"\n" }, false)?
+    assert denied.status == 0
+    assert denied.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no \\\"x\\\"\\n\"}}\n"
+    let asked = answer_with(.Claude, "{}", .Ask { reason: "sure?" }, true)?
+    assert asked.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"sure?\"}}\n"
+}
+
+test "a Claude rewrite sends back every other field untouched" {
+    let input = r#"{"description":"d\n","command":"old","timeout":1.50,"big":123456789012345678901234567890,"nested":{"command":"keep"},"command":"older"}"#
+    let answer = answer_with(.Claude, input, .Rewrite { command: "new" }, false)?
+    assert answer.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"command\":\"new\",\"description\":\"d\\n\",\"timeout\":1.50,\"big\":123456789012345678901234567890,\"nested\":{\"command\":\"keep\"}}}}\n"
+    let bare = answer_with(.Claude, "{}", .Rewrite { command: "new" }, false)?
+    assert bare.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"command\":\"new\"}}}\n"
+}
+
+test "Codex is answered through stderr and the exit status" {
+    assert answer_with(.Codex, "{}", .Allow, false)?.status == 0
+    let denied = answer_with(.Codex, "{}", .Deny { reason: "no" }, true)?
+    assert denied.status == 2
+    assert denied.out == ""
+    assert denied.err == "blood-hooks blocked: no\n"
+    assert answer_with(.Codex, "{}", .Ask { reason: "sure?" }, false)?.err == "blood-hooks blocked: sure?\n"
+    assert answer_with(.Codex, "{}", .Ask { reason: "sure?" }, true)?.status == 0
+    let rewritten = answer_with(.Codex, "{}", .Rewrite { command: "pkill -f '[x]'" }, false)?
+    assert rewritten.status == 2
+    assert rewritten.err == "blood-hooks blocked self-matching pkill/pgrep -f pattern. Re-run with bracketed pattern: pkill -f '[x]'\n"
+}
+
+test "Antigravity always gets a decision" {
+    assert answer_with(.Antigravity, "{}", .Allow, false)?.out == "{\"decision\":\"allow\"}\n"
+    assert answer_with(.Antigravity, "{}", .Deny { reason: "no" }, false)?.out == "{\"decision\":\"deny\",\"reason\":\"no\"}\n"
+    assert answer_with(.Antigravity, "{}", .Ask { reason: "a" }, true)?.out == "{\"decision\":\"ask\",\"reason\":\"a\"}\n"
+    assert answer_with(.Antigravity, "{}", .Rewrite { command: "c" }, false)?.out == "{\"decision\":\"allow\",\"overwrite\":{\"CommandLine\":\"c\"}}\n"
+}
+
+test "OpenCode and Pi share one protocol" {
+    for agent in [Agent.OpenCode, Agent.Pi] {
+        assert answer_with(agent, "{}", .Allow, false)?.out == "{\"decision\":\"allow\"}\n"
+        assert answer_with(agent, "{}", .Deny { reason: "no" }, true)?.out == "{\"decision\":\"deny\",\"reason\":\"no\"}\n"
+        assert answer_with(agent, "{}", .Ask { reason: "a" }, false)?.out == "{\"decision\":\"ask\",\"reason\":\"a\"}\n"
+        assert answer_with(agent, "{}", .Ask { reason: "a" }, true)?.out == "{\"decision\":\"allow\"}\n"
+        assert answer_with(agent, "{}", .Rewrite { command: "c" }, false)?.out == "{\"command\":\"c\",\"decision\":\"rewrite\"}\n"
+    }
+}
+
+test "a refusal that cannot be written still blocks" {
+    provide { std.sys.Stdio.Full, std.sys.Env.Test } {
+        let event = normalize(.Some(.Claude), "PreToolUse", std.json.Doc.new())
+        assert emit(event, .Deny { reason: "no" }, false) == 2
+        assert emit(event, .Allow, false) == 0
+    }
+}

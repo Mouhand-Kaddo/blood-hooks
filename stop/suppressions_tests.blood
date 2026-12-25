@@ -1,0 +1,59 @@
+namespace blood_hooks.stop
+
+test "finds comments that silence a checker" {
+    let cases: Vec<(str, str)> = [
+        ("a.py", "x = foo()  # type: ignore[arg-type]"),
+        ("a.py", "d = {'type:x': 1}  # type: ignore"),
+        ("a.py", "x = foo()  # ty: ignore"),
+        ("a.py", "x = foo()  # pyright: ignore"),
+        ("a.py", "x = foo()  # noqa: E501"),
+        ("a.ts", "// eslint-disable-next-line"),
+        ("a.ts", "// @ts-expect-error legacy"),
+        ("a.rs", "#[allow(dead_code)]"),
+        ("a.rs", "#![allow(unused)]"),
+        ("a.go", "//nolint:errcheck"),
+    ]
+    for (file, line) in cases { assert suppression(file, line).is_some() }
+}
+
+test "ignores the same words outside comments" {
+    let cases: Vec<(str, str)> = [
+        ("a.ts", "const obj = { property: ignoreCase, empty: ignoreEmpty };"),
+        ("a.ts", "const url = \"https://example.test/noqa\";"),
+        ("a.ts", "const url2 = `https://example.test/eslint-disable`;"),
+        ("a.py", "msg = 'https://example.test/#noqa'"),
+        ("a.rs", "const LITERALS: &[&str] = &[\"noqa\", \"nolint\", \"#[allow(\"];"),
+        ("a.py", "msg = 'noqa is not a comment here'"),
+        ("a.rs", "let allow_list = vec![1, 2];"),
+        ("a.py", "x = 1  # prototype: ignored"),
+        ("a.ts", "a \\"),
+        ("a.ts", "'\\"),
+        ("a.ts", "/"),
+        ("a.txt", "# noqa"),
+        ("a.py", ""),
+    ]
+    for (file, line) in cases { assert suppression(file, line).is_none() }
+}
+
+test "a diff reports only suppressions its hunk or a deleted file did not already have" {
+    let search = SuppressionSearch { fresh: [], removed: Map.new() }
+    read_diff(mut search, """
+--- a/app.py
++++ b/app.py	
+@@ -1 +1 @@
+<x = 1  # noqa
+>x = 2  # noqa
+@@ -9 +9 @@
+>y = 2  # noqa
+--- a/old.py
++++ /dev/null
+@@ -1 +0,0 @@
+<  z = 3  # nosec
+""")
+    assert search.fresh.len() == 1
+    assert search.fresh[0] == "app.py: y = 2  # noqa"
+
+    read_new_file(mut search, "new.py", "z = 3  # nosec\r\nz = 3  # nosec")
+    assert search.fresh.len() == 2
+    assert search.fresh[1] == "new.py: z = 3  # nosec"
+}

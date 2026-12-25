@@ -1,0 +1,121 @@
+namespace blood_hooks.shell
+
+@derive(Copy, Eq)
+priv enum CaseState { ExpectWord, ExpectIn, PatternStart, PatternRest, Body }
+
+@derive(Copy)
+priv struct CaseFrame { level: u64, state: CaseState }
+
+/// Where scanning stands inside a `$(..)`: how many parentheses are open, whether a keyword would
+/// count here, and the `case` statements around it, whose patterns end in a `)` that closes nothing.
+priv struct CommandPosition { level: u64, at_command: bool, cases: Vec<CaseFrame> }
+
+priv fn command_start() -> CommandPosition { CommandPosition { level: 1, at_command: true, cases: [] } }
+
+priv fn case_state(position: CommandPosition) -> Option<CaseState> {
+    let count = position.cases.len()
+    if count == 0 { return .None }
+    let top = position.cases[count - 1]
+    if top.level == position.level { .Some(top.state) } else { .None }
+}
+
+priv fn enter_case_state(mut position: CommandPosition, state: CaseState) {
+    let count = position.cases.len()
+    if count > 0 { position.cases[count - 1].state = state }
+}
+
+priv fn in_case_pattern(position: CommandPosition) -> bool {
+    match case_state(position) {
+        .Some(.PatternStart) | .Some(.PatternRest) => true,
+        .Some(.ExpectWord) | .Some(.ExpectIn) | .Some(.Body) | .None => false,
+    }
+}
+
+priv fn pass_quoted_word(mut position: CommandPosition) {
+    match case_state(position) {
+        .Some(.ExpectWord) => enter_case_state(mut position, .ExpectIn),
+        .Some(.PatternStart) => enter_case_state(mut position, .PatternRest),
+        .Some(.ExpectIn) | .Some(.PatternRest) | .Some(.Body) | .None => {}
+    }
+}
+
+priv fn pass_word(mut position: CommandPosition, word: str) {
+    let was_at_command = position.at_command
+    position.at_command = false
+    match case_state(position) {
+        .Some(.ExpectWord) => enter_case_state(mut position, .ExpectIn),
+        .Some(.ExpectIn) => {
+            if word == "in" { enter_case_state(mut position, .PatternStart) }
+        }
+        .Some(.PatternStart) => {
+            if word == "esac" { position.cases.truncate(position.cases.len() - 1) } else { enter_case_state(mut position, .PatternRest) }
+        }
+        .Some(.PatternRest) => {}
+        .Some(.Body) => {
+            if was_at_command && word == "esac" {
+                position.cases.truncate(position.cases.len() - 1)
+            } else {
+                pass_command_word(mut position, word, was_at_command)
+            }
+        }
+        .None => pass_command_word(mut position, word, was_at_command),
+    }
+}
+
+priv fn pass_command_word(mut position: CommandPosition, word: str, was_at_command: bool) {
+    if was_at_command && word == "case" {
+        position.cases.push(CaseFrame { level: position.level, state: .ExpectWord })
+    } else {
+        position.at_command = is_command_prefix(word)
+    }
+}
+
+priv fn is_command_prefix(word: str) -> bool {
+    match word {
+        "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{" => true,
+        _ => false,
+    }
+}
+
+/// Moves past the separator at `at`. True when it is the `)` that closes the substitution.
+priv fn pass_separator(mut position: CommandPosition, bytes: [u8], at: u64) -> bool {
+    let in_pattern = in_case_pattern(position)
+    match bytes[at] {
+        '\n' | '&' => {
+            if !in_pattern { position.at_command = true }
+        }
+        ';' => {
+            position.at_command = true
+            if separator_length(bytes, at) > 1 && case_state(position) == .Some(.Body) {
+                enter_case_state(mut position, .PatternStart)
+            }
+        }
+        '|' => {
+            position.at_command = !in_pattern
+            if in_pattern { enter_case_state(mut position, .PatternRest) }
+        }
+        '(' => {
+            if in_pattern {
+                enter_case_state(mut position, .PatternRest)
+            } else {
+                position.level += 1
+                position.at_command = true
+            }
+        }
+        ')' => {
+            if !in_pattern && position.level == 1 { return true }
+            if in_pattern { enter_case_state(mut position, .Body) } else { position.level -= 1 }
+            position.at_command = true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// `;;`, `;&` and `;;&` end a case clause in one step; every other separator is one byte.
+priv fn separator_length(bytes: [u8], at: u64) -> u64 {
+    if bytes[at] != ';' { return 1 }
+    if byte_is(bytes, at + 1, '&') { return 2 }
+    if !byte_is(bytes, at + 1, ';') { return 1 }
+    if byte_is(bytes, at + 2, '&') { 3 } else { 2 }
+}

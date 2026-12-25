@@ -1,0 +1,58 @@
+namespace blood_hooks
+
+priv layer SameUser: blood_hooks.host.Owner {
+    fn effective_user() -> u32 { 1000 }
+    fn of_open_file(_fd: std.os.Fd) -> Option<u32> { .Some(1000) }
+    fn of_path(_path: str) -> Option<u32> { .Some(1000) }
+}
+
+priv struct Finished { priv status: u8, priv out: str, priv err: str }
+
+priv fn finish(args: [str], input: str) -> Finished needs { std.sys.Process } fails { std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, SameUser } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let status = run(args)
+        Finished { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "help and bad arguments explain themselves" {
+    provide { std.sys.SystemProcess } {
+        let bare = finish([], "")?
+        assert bare.status == 0
+        assert bare.err.starts_with("blood-hooks v0.1.0 — cross-agent hook binary")
+        assert finish(["--help"], "")?.err == bare.err
+        let missing = finish(["--agent", "pi"], "")?
+        assert missing.status == 2
+        assert missing.err == bare.err
+        assert finish(["--agent"], "")?.err == "blood-hooks: --agent requires a value\n"
+        assert finish(["--config"], "")?.err == "blood-hooks: --config requires a path\n"
+        let unknown_agent = finish(["--agent", "vim", "pre-tool"], "{}")?
+        assert unknown_agent.status == 2
+        assert unknown_agent.err == "blood-hooks: unknown agent 'vim' (use auto|claude|agy|codex|opencode|pi)\n"
+        let unknown = finish(["dance"], "")?
+        assert unknown.status == 2
+        assert unknown.err.starts_with("blood-hooks: unknown subcommand 'dance'\nblood-hooks v0.1.0")
+    }
+}
+
+test "harmless calls pass" {
+    provide { std.sys.SystemProcess } {
+        let allowed = finish(["pre-tool"], r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#)?
+        assert allowed.status == 0
+        assert allowed.out == ""
+        assert finish(["--agent", "auto", "pre-tool"], "")?.status == 0
+    }
+}
+
+test "input that cannot be read is denied for every agent" {
+    provide { std.sys.SystemProcess } {
+        for input in ["{", "[]", "{\"tool_name\":\"Bash\"", "\"x\""] {
+            assert finish(["--agent", "claude", "pre-tool"], input)?.out.contains("\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Malformed hook ")
+            assert finish(["--agent", "codex", "pre-tool"], input)?.status == 2
+            for agent in ["agy", "opencode", "pi"] {
+                assert finish(["--agent", agent.clone(), "pre-tool"], input)?.out.starts_with("{\"decision\":\"deny\",\"reason\":\"Malformed hook ")
+            }
+        }
+    }
+}

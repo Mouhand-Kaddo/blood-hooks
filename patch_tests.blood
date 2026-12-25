@@ -1,0 +1,33 @@
+namespace blood_hooks.event
+
+test "an added line that looks like a diff header is content inside an envelope" {
+    let patch = read_patch("*** Begin Patch\n*** Update File: app.py\n@@\n+++ 0 # key\n--- .env\n*** End Patch\n")
+    assert patch.paths == ["app.py"]
+    assert patch.added == "++ 0 # key\n"
+}
+
+test "every envelope header names a file, once" {
+    let patch = read_patch("*** Add File: a\n+x\n*** Move to: b\n*** Delete File: a\n")
+    assert patch.paths == ["a", "b"]
+    assert patch.added == "x\n"
+    assert patch.is_structured
+}
+
+test "unified diffs name their files and count their hunks" {
+    let env = read_patch("--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n+SECRET=1\n")
+    assert env.paths == [".env"]
+    assert env.added == "SECRET=1\n"
+
+    let notes = read_patch("--- a/notes.txt\t2026\n+++ b/notes.txt\n@@ -1,1 +1,2 @@\n hello\n+++ .env\n")
+    assert notes.paths == ["notes.txt"]
+    assert notes.added == "++ .env\n"
+
+    let created = read_patch("--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n--- a/other\n")
+    assert created.paths == ["new", "other"]
+}
+
+test "plain text is not a patch" {
+    let patch = read_patch("hello\r\nworld")
+    assert patch.paths.len() == 0
+    assert !patch.is_structured
+}

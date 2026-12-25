@@ -1,0 +1,196 @@
+namespace blood_hooks.self_match
+
+@derive(Copy)
+priv struct SearchOption { priv matches_full: bool, priv takes_next: bool }
+
+@derive(Copy)
+priv enum Redirect { Absent, Attached, TargetNext }
+
+/// The pattern given to `pkill` or `pgrep`, when they match it against whole command lines.
+priv fn full_match_pattern(text: str, words: [str], places: [Place]) -> Option<Range> {
+    let bytes: [u8] = text
+    let matches_full = false
+    let pattern: Option<Range> = .None
+    let skip_target = false
+    let skip_value = false
+    let options_ended = false
+    for i in 0..words.len() {
+        if skip_target {
+            skip_target = false
+            continue
+        }
+        let word = words[i]
+        let place = places[i]
+        match redirect_kind(bytes[place.start..place.end]) {
+            .TargetNext => {
+                skip_target = true
+                continue
+            }
+            .Attached => continue,
+            .Absent => {}
+        }
+        if skip_value {
+            skip_value = false
+        } else if !options_ended && word == "--" {
+            options_ended = true
+        } else if !options_ended && word.starts_with("-") {
+            let option = search_option(word)
+            matches_full = matches_full || option.matches_full
+            skip_value = option.takes_next
+        } else {
+            pattern = .Some(Range { start: place.start, end: place.end })
+        }
+    }
+    if matches_full { pattern } else { .None }
+}
+
+/// Reads a word as written, so `">x"` in quotes is not a redirect.
+priv fn redirect_kind(raw: [u8]) -> Redirect {
+    let i: u64 = 0
+    while is_digit(peek(raw, i)) {
+        i += 1
+    }
+    let first = peek(raw, i)
+    let second = peek(raw, i + 1)
+    let third = peek(raw, i + 2)
+    let length: u64 = match first {
+        '&' if second == '>' => if third == '>' { 3 } else { 2 },
+        '<' if second == '<' => if third is '<' | '-' { 3 } else { 2 },
+        '<' => if second is '>' | '&' { 2 } else { 1 },
+        '>' => if second is '>' | '&' | '|' { 2 } else { 1 },
+        _ => return .Absent,
+    }
+    if i + length == raw.len() { .TargetNext } else { .Attached }
+}
+
+priv fn search_option(word: str) -> SearchOption {
+    if word == "--full" {
+        return SearchOption { matches_full: true, takes_next: false }
+    }
+    if word is "--uid" | "--euid" | "--gid" | "--pgroup" | "--session" | "--terminal" | "--parent" | "--pidfile" | "--signal" | "--older" | "--ns" | "--nslist" | "--cgroup" | "--delimiter" {
+        return SearchOption { matches_full: false, takes_next: true }
+    }
+    let letters: [u8] = word[1..word.len()]
+    if letters.len() == 0 || letters[0] == '-' || is_signal(letters) {
+        return SearchOption { matches_full: false, takes_next: false }
+    }
+    let matches_full = false
+    for i in 0..letters.len() {
+        if letters[i] is 'u' | 'U' | 'G' | 'g' | 's' | 't' | 'P' | 'F' | 'O' | 'd' {
+            return SearchOption { matches_full, takes_next: i + 1 == letters.len() }
+        }
+        matches_full = matches_full || letters[i] == 'f'
+    }
+    SearchOption { matches_full, takes_next: false }
+}
+
+priv fn is_signal(letters: [u8]) -> bool {
+    if all_digits(letters) {
+        return true
+    }
+    let name = ""
+    for letter in letters {
+        if letter >= 'a' && letter <= 'z' {
+            name.push_byte(letter - 32)
+        } else if letter < 128 {
+            name.push_byte(letter)
+        } else {
+            name.push("?")
+        }
+    }
+    if name.starts_with("SIG") {
+        return name.len() > 3
+    }
+    if name.starts_with("RTMIN") || name.starts_with("RTMAX") {
+        return true
+    }
+    name is "HUP" | "INT" | "QUIT" | "ILL" | "TRAP" | "ABRT" | "IOT" | "BUS" | "FPE" | "KILL" | "USR1" | "SEGV" | "USR2" | "PIPE" | "ALRM" | "TERM" | "STKFLT" | "CHLD" | "CLD" | "CONT" | "STOP" | "TSTP" | "TTIN" | "TTOU" | "URG" | "XCPU" | "XFSZ" | "VTALRM" | "PROF" | "WINCH" | "IO" | "POLL" | "PWR" | "SYS"
+}
+
+priv fn is_bracketable(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || is_digit(byte) || (byte is '_' | '/' | ':' | '@' | '%' | ',' | '=' | '+' | '-')
+}
+
+/// Brackets the first character of every alternative in the pattern.
+priv fn bracket_pattern(text: str, pattern: Range, reader: Reader, mut brackets: Vec<Bracket>) -> () fails { CannotRewrite } {
+    if reader is .Shell(level) && level >= 2 {
+        fail CannotRewrite {}
+    }
+    let bytes: [u8] = text
+    let quote: Option<u8> = .None
+    let at_start = true
+    let in_set = false
+    let set_is_empty = false
+    let escaped = false
+    for i in pattern.start..pattern.end {
+        let byte = bytes[i]
+        if is_continuation(byte) {
+            continue
+        }
+        if quote is .Some(open) {
+            if byte == open && !(open == '"' && escaped) {
+                quote = .None
+                escaped = false
+                continue
+            }
+        } else if !escaped && (byte is '\'' | '"') {
+            quote = .Some(byte)
+            continue
+        }
+        if escaped {
+            escaped = false
+            if at_start {
+                fail CannotRewrite {}
+            }
+        } else if byte == '\\' {
+            escaped = true
+        } else if in_set {
+            in_set = byte != ']' || set_is_empty
+            set_is_empty = false
+        } else if byte == '[' {
+            in_set = true
+            set_is_empty = true
+            at_start = false
+        } else if at_start && byte != '^' {
+            if !is_bracketable(byte) {
+                fail CannotRewrite {}
+            }
+            add_bracket(mut brackets, i, opening_bracket(reader, quote.is_some()))?
+            at_start = false
+        } else if byte == '|' {
+            at_start = true
+        }
+    }
+    if at_start {
+        fail CannotRewrite {}
+    }
+}
+
+priv fn opening_bracket(reader: Reader, in_quotes: bool) -> view str {
+    match reader {
+        .EnvSplit => "[",
+        .Shell(level) => {
+            if level == 0 && in_quotes {
+                "["
+            } else if level == 0 || in_quotes {
+                "\\["
+            } else {
+                "\\\\\\["
+            }
+        }
+    }
+}
+
+/// Keeps brackets in order of place; the first one asked for at a place wins.
+priv fn add_bracket(mut brackets: Vec<Bracket>, at: u64, opening: str) -> () fails { CannotRewrite } {
+    let position = brackets.len()
+    while position > 0 && brackets[position - 1].at > at {
+        position -= 1
+    }
+    if position > 0 && brackets[position - 1].at == at {
+        return
+    }
+    brackets.insert(position, Bracket { at, opening: opening.clone() }) catch {
+        std.NotFound { .. } => fail CannotRewrite {},
+    }
+}

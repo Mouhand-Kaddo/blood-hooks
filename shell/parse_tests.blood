@@ -1,0 +1,60 @@
+namespace blood_hooks.shell
+
+/// Pipelines joined by ` ; `, commands by ` | `, each word in brackets, redirects marked.
+priv fn outline(command: str) -> str {
+    let text = ""
+    for pipeline in parse(command) {
+        if text.len() > 0 { text.push(" ; ") }
+        for at in 0..pipeline.commands.len() {
+            if at > 0 { text.push(" | ") }
+            for token in pipeline.commands[at].tokens { text.push("[$token]") }
+            for target in pipeline.commands[at].redirects { text.push(">[$target]") }
+            for source in pipeline.commands[at].read_redirects { text.push("<[$source]") }
+        }
+    }
+    text
+}
+
+test "operators separate pipelines and commands" {
+    assert outline("a 1 | b |& c && d || e; f & g\nh") == "[a][1] | [b] | [c] ; [d] ; [e] ; [f] ; [g] ; [h]"
+    assert outline("(a; b) # c") == "[a] ; [b]"
+    assert outline("a |\n\n b") == "[a] | [b]"
+    assert outline(" ;; | && ") == ""
+}
+
+test "quotes and escapes join into one word" {
+    assert outline("a'b c'\"d \\\" \\x\"\\ e") == "[ab cd \" \\x e]"
+    assert outline("a \\\n b '' \"\"") == "[a][b][][]"
+    assert outline("$$'x\\ty' a#b") == "[x\ty][a#b]"
+    assert outline("é \\é \"ñ\\ñ\" '日 本'") == "[é][é][ñ\\ñ][日 本]"
+}
+
+test "every redirect form finds its target" {
+    assert outline("a >b 2>>c >|d &>e &>>f >&g <>h") == "[a]>[b]>[c]>[d]>[e]>[f]>[g]>[h]"
+    assert outline("a <b 2>&1 <&3- >&- c") == "[a][c]<[b]"
+    assert outline("a <<<word b") == "[a][b]"
+    assert outline("a2>b") == "[a2]>[b]"
+    assert outline("a >&2x") == "[a]>[2x]"
+}
+
+test "substitutions are parsed before the command holding them" {
+    assert outline("a \"$$(b `c`)\"") == "[c] ; [b][`c`] ; [a][$$(b `c`)]"
+    assert outline("diff <(a) >(b)") == "[a] ; [b] ; [diff][<(a)][>(b)]"
+    assert outline("a $$((1+$$(b)))") == "[b] ; [1+$$(b)] ; [a][$$((1+$$(b))))]"
+}
+
+test "heredoc bodies are skipped but their substitutions run" {
+    assert outline("cat <<EOF >f\nrm x $$(rm y)\nEOF\nls") == "[cat]>[f] ; [ls] ; [rm][y]"
+    assert outline("cat <<'EOF'\n$$(rm y)\nEOF") == "[cat]"
+}
+
+test "nesting past the limit is reported" {
+    assert !parse_nested("$$($$($$($$(a))))", 0).depth_exceeded
+    assert parse_nested("$$($$($$($$($$(a)))))", 0).depth_exceeded
+    assert parse_nested("a", 5).depth_exceeded
+    assert !parse_nested("a", 4).depth_exceeded
+}
+
+test "an unterminated substitution runs to the end" {
+    assert outline("a; b \"x$$(c") == "[a] ; [c] ; [b][x$$(c)]"
+}

@@ -1,0 +1,41 @@
+namespace blood_hooks.statusline
+
+test "shortens paths like starship with truncation 2" {
+    let home = Option.Some("/home/alice")
+    assert shorten_dir("/home/alice", home) == "~"
+    assert shorten_dir("/home/alice/", .Some("/home/alice/")) == "~"
+    assert shorten_dir("/home/alice/proj", home) == "~/proj"
+    assert shorten_dir("/home/alice/proj/", home) == "~/proj"
+    assert shorten_dir("/home/alice/work/app", home) == ".../work/app"
+    assert shorten_dir("/home/alicia", home) == "/home/alicia"
+    assert shorten_dir("/tmp/foo", home) == "/tmp/foo"
+    assert shorten_dir("/tmp/a/b/c", home) == ".../b/c"
+    assert shorten_dir("/", .None) == "/"
+}
+
+test "formats branches and detached heads" {
+    assert format_branch("ref: refs/heads/main") == .Some("main")
+    assert format_branch("ref: refs/heads/feat/fast-hook") == .Some("feat/fast-hook")
+    assert format_branch("ref: refs/heads/") == .None
+    assert format_branch("04afeda1234567890") == .Some("04afeda")
+    assert format_branch("none") == .None
+    assert format_branch("éééééééé") == .None
+}
+
+test "renders the directory, branch, model and context" {
+    provide { std.sys.MemFs } {
+        let payload = std.json.Doc.parse(r#"{"workspace":{"current_dir":"/tmp/a/app"},"model":{"display_name":"Sonnet 5.5"},"context_window":{"used_percentage":42.4}}"#)?
+        assert render(payload, .Some("/home/alice"), "/") == "\x1b[1;37m.../a/app\x1b[0m \x1b[0;90m| Sonnet 5.5\x1b[0m \x1b[0;90m| ctx 42%\x1b[0m"
+        std.sys.Fs.make_dir_all("/tmp/a/app/.git")?
+        std.sys.write_text("/tmp/a/app/.git/HEAD", "ref: refs/heads/main\n")?
+        assert render(payload, .None, "/").contains(" \x1b[0;37m on main\x1b[0m")
+    }
+}
+
+test "falls back to the working directory when the payload has none" {
+    provide { std.sys.MemFs } {
+        let null_dir = std.json.Doc.parse(r#"{"workspace":{"current_dir":null},"cwd":"/a","context_window":{"used_percentage":"12.5"}}"#)?
+        assert render(null_dir, .None, "/w") == "\x1b[1;37m/w\x1b[0m \x1b[0;90m| ctx 12%\x1b[0m"
+        assert render(std.json.Doc.parse(r#"{"cwd":"/a"}"#)?, .None, "/w") == "\x1b[1;37m/a\x1b[0m"
+    }
+}

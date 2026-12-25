@@ -1,11 +1,45 @@
 namespace blood_hooks.shell
 
-pub fn is_env_assignment(token: str) -> bool { false }
+pub fn is_env_assignment(token: str) -> bool {
+    let bytes: [u8] = token
+    for at in 0..bytes.len() {
+        let byte = bytes[at]
+        if byte == '=' { return at > 0 }
+        if !is_variable_byte(byte) { return false }
+    }
+    false
+}
 
-pub fn is_cmd_subst_token(token: str) -> bool { false }
+priv fn is_variable_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_'
+}
+
+pub fn is_cmd_subst_token(token: str) -> bool {
+    let bytes: [u8] = token
+    if bytes.len() < 2 { return false }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(next) = closed_substitution_end(token, at) else { return false }
+        at = next
+    }
+    true
+}
+
+priv fn closed_substitution_end(token: str, at: u64) -> Option<u64> {
+    let bytes: [u8] = token
+    if byte_is(bytes, at, '$') && byte_is(bytes, at + 1, '(') {
+        let .Some(span) = scan_cmd_subst(token, at + 2) else { return .None }
+        return if span.next > at + 2 && byte_is(bytes, span.next - 1, ')') { .Some(span.next) } else { .None }
+    }
+    if byte_is(bytes, at, '`') {
+        let .Some(span) = scan_backtick_subst(token, at + 1) else { return .None }
+        return if span.next > at + 1 && byte_is(bytes, span.next - 1, '`') { .Some(span.next) } else { .None }
+    }
+    .None
+}
 
 /// What a short option of `env` does with the words after it.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum EnvOption {
     NotAnOption,
     Flag,
@@ -15,25 +49,299 @@ pub enum EnvOption {
     SplitNext,
 }
 
-pub fn env_option(flag: str) -> EnvOption { .NotAnOption }
+pub fn env_option(flag: str) -> EnvOption {
+    if flag == "-" { return .Flag }
+    if !is_short_cluster(flag) { return .NotAnOption }
+    let bytes: [u8] = flag
+    for at in 1..bytes.len() {
+        let is_last = at + 1 == bytes.len()
+        match bytes[at] {
+            'u' | 'C' | 'a' => { return if is_last { .TakesNext } else { .Flag } }
+            'S' => { return if is_last { .SplitNext } else { .SplitAttached { at: at + 1 } } }
+            _ => {}
+        }
+    }
+    .Flag
+}
+
+priv fn is_short_cluster(flag: str) -> bool {
+    let bytes: [u8] = flag
+    bytes.len() > 1 && bytes[0] == '-' && bytes[1] != '-'
+}
 
 /// Whether a cluster of short options ends in one of `value_options` and so takes the next word.
-pub fn takes_next_word(flag: str, value_options: str) -> bool { false }
+pub fn takes_next_word(flag: str, value_options: str) -> bool {
+    if !is_short_cluster(flag) { return false }
+    let bytes: [u8] = flag
+    let options: [u8] = value_options
+    for at in 1..bytes.len() {
+        for option in options {
+            if bytes[at] == option { return at + 1 == bytes.len() }
+        }
+    }
+    false
+}
 
 @derive(Copy, Eq, Show)
 pub struct ShellFlag { pub runs_command: bool, pub takes_next: bool }
 
-pub fn shell_flag(flag: str) -> ShellFlag { ShellFlag { runs_command: false, takes_next: false } }
+pub fn shell_flag(flag: str) -> ShellFlag {
+    if flag == "--rcfile" || flag == "--init-file" { return ShellFlag { runs_command: false, takes_next: true } }
+    let result = ShellFlag { runs_command: false, takes_next: false }
+    if flag.starts_with("--") || flag.starts_with("++") { return result }
+    let bytes: [u8] = flag
+    let is_dash = byte_is(bytes, 0, '-')
+    if !is_dash && !byte_is(bytes, 0, '+') { return result }
+    for at in 1..bytes.len() {
+        match bytes[at] {
+            'c' => { if is_dash { result.runs_command = true } }
+            'o' | 'O' => {
+                result.takes_next = true
+                return result
+            }
+            _ => {}
+        }
+    }
+    result
+}
 
 /// The index of the program a command really runs, past `sudo`, `env`, assignments and the like.
 /// Its name is `basename(tokens[i])` and its arguments are `tokens[i + 1..]`.
-pub fn program_index(tokens: [str]) -> Option<u64> { if tokens.len() == 0 { .None } else { .Some(0) } }
+pub fn program_index(tokens: [str]) -> Option<u64> {
+    let at: u64 = 0
+    while at < tokens.len() {
+        if is_shell_keyword(tokens[at]) || is_env_assignment(tokens[at]) || is_cmd_subst_token(tokens[at]) {
+            at += 1
+            continue
+        }
+        match basename(tokens[at]) {
+            "sudo" | "doas" => { at = skip_options(tokens, at + 1, "ugCDRUphTrt", is_sudo_value_option) }
+            "env" => {
+                match scan_env_options(tokens, at + 1) {
+                    .Split { .. } => { return .Some(at) }
+                    .Program { at: next } => { at = next }
+                }
+            }
+            "command" | "builtin" | "time" | "nohup" => { at = skip_options(tokens, at + 1, "", is_never_value_option) }
+            "exec" => { at = skip_options(tokens, at + 1, "a", is_never_value_option) }
+            "nice" => { at = skip_options(tokens, at + 1, "n", is_nice_value_option) }
+            "timeout" => {
+                at = skip_options(tokens, at + 1, "ks", is_timeout_value_option)
+                while at < tokens.len() && is_cmd_subst_token(tokens[at]) { at += 1 }
+                at += 1
+            }
+            _ => { return .Some(at) }
+        }
+    }
+    .None
+}
 
-pub fn basename(path: str) -> view str { path[0..path.len()] }
+priv fn is_shell_keyword(token: str) -> bool {
+    match token {
+        "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{" | "}" => true,
+        _ => false,
+    }
+}
+
+priv fn is_sudo_value_option(option: str) -> bool {
+    match option {
+        "--user" | "--group" | "--close-from" | "--chdir" | "--chroot" | "--other-user" => true,
+        "--prompt" | "--host" | "--command-timeout" | "--role" | "--type" => true,
+        _ => false,
+    }
+}
+
+priv fn is_nice_value_option(option: str) -> bool { option == "--adjustment" }
+
+priv fn is_timeout_value_option(option: str) -> bool { option == "--kill-after" || option == "--signal" }
+
+priv fn is_never_value_option(_option: str) -> bool { false }
+
+/// Where the words after a wrapper's options begin, which may lie past the end of `tokens`.
+priv fn skip_options(tokens: [str], start: u64, short_values: str, is_long_value: fn(str) -> bool) -> u64 {
+    let at = start
+    while at < tokens.len() {
+        if tokens[at] == "--" { return at + 1 }
+        if is_cmd_subst_token(tokens[at]) {
+            at += 1
+        } else if !tokens[at].starts_with("-") {
+            return at
+        } else if is_long_value(tokens[at]) || takes_next_word(tokens[at], short_values) {
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    at
+}
+
+@derive(Copy)
+priv enum EnvTarget {
+    /// The words to split are `args[word][offset..]`, and `args[word]` may not exist.
+    Split { word: u64, offset: u64 },
+    Program { at: u64 },
+}
+
+priv fn scan_env_options(args: [str], start: u64) -> EnvTarget {
+    let split_prefix = "--split-string="
+    let at = start
+    while at < args.len() {
+        if args[at] == "--" { return .Program { at: at + 1 } }
+        if is_cmd_subst_token(args[at]) {
+            at += 1
+        } else if args[at] == "--split-string" {
+            return .Split { word: at + 1, offset: 0 }
+        } else if args[at].starts_with(split_prefix) {
+            return .Split { word: at, offset: split_prefix.len() }
+        } else if args[at] == "--unset" || args[at] == "--chdir" || args[at] == "--argv0" {
+            at += 2
+        } else if args[at].starts_with("--") || is_env_assignment(args[at]) {
+            at += 1
+        } else {
+            match env_option(args[at]) {
+                .SplitAttached { at: offset } => { return .Split { word: at, offset } }
+                .SplitNext => { return .Split { word: at + 1, offset: 0 } }
+                .TakesNext => { at += 2 }
+                .Flag => { at += 1 }
+                .NotAnOption => { return .Program { at } }
+            }
+        }
+    }
+    .Program { at }
+}
+
+pub fn basename(path: str) -> view str {
+    let bytes: [u8] = path
+    let start = bytes.len()
+    while start > 0 && bytes[start - 1] != '/' { start -= 1 }
+    path[start..path.len()]
+}
 
 /// The script given to `sh -c` or `eval`.
-pub fn nested_script(program: str, args: [str]) -> Option<str> { .None }
+pub fn nested_script(program: str, args: [str]) -> Option<str> {
+    match program {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => shell_script(args),
+        "eval" => eval_script(args),
+        _ => .None,
+    }
+}
 
-pub fn split_env_words(text: str) -> Vec<str> { [] }
+priv fn shell_script(args: [str]) -> Option<str> {
+    let at: u64 = 0
+    let runs_command = false
+    while at < args.len() {
+        if args[at] == "--" {
+            at += 1
+            break
+        }
+        if is_cmd_subst_token(args[at]) {
+            at += 1
+        } else if args[at].starts_with("-") || args[at].starts_with("+") {
+            let flag = shell_flag(args[at])
+            if flag.runs_command { runs_command = true }
+            at += if flag.takes_next { 2 } else { 1 }
+        } else {
+            break
+        }
+    }
+    if runs_command && at < args.len() { .Some(args[at].clone()) } else { .None }
+}
 
-pub fn expand_env_split(args: [str]) -> Option<Vec<str>> { .None }
+priv fn eval_script(args: [str]) -> Option<str> {
+    let at: u64 = 0
+    while at < args.len() && is_cmd_subst_token(args[at]) { at += 1 }
+    if at < args.len() && args[at] == "--" { at += 1 }
+    if at >= args.len() { return .None }
+    let script = args[at].clone()
+    for next in at + 1..args.len() {
+        script.push(" ")
+        script.push(args[next])
+    }
+    .Some(script)
+}
+
+/// Splits the text given to `env -S`, which has its own quoting and escapes.
+pub fn split_env_words(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let words: Vec<str> = []
+    let word = ""
+    let has_word = false
+    let quote: Option<u8> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if quote is .Some(open) && byte == open {
+            quote = .None
+            at += 1
+        } else if byte == '\\' && at + 1 < bytes.len() && !(quote is .Some('\'')) {
+            let escaped = bytes[at + 1]
+            at += 1
+            if escaped == '_' && quote.is_none() {
+                if has_word { words.push(std.mem.take(mut word)) }
+                has_word = false
+                at += 1
+            } else {
+                has_word = true
+                let plain = unescape_env_byte(escaped)
+                if plain < 0x80 {
+                    word.push_byte(plain)
+                    at += 1
+                } else {
+                    let end = env_plain_end(bytes, at)
+                    word.push(text[at..end])
+                    at = end
+                }
+            }
+        } else if quote.is_none() && (byte == '\'' || byte == '"') {
+            quote = .Some(byte)
+            has_word = true
+            at += 1
+        } else if quote.is_none() && byte == '#' && !has_word {
+            break
+        } else if quote.is_none() && is_env_space(byte) {
+            if has_word { words.push(std.mem.take(mut word)) }
+            has_word = false
+            at += 1
+        } else {
+            let end = env_plain_end(bytes, at)
+            word.push(text[at..end])
+            has_word = true
+            at = end
+        }
+    }
+    if has_word { words.push(move word) }
+    words
+}
+
+priv fn is_env_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' }
+
+priv fn unescape_env_byte(byte: u8) -> u8 {
+    match byte {
+        '_' => ' ',
+        't' => '\t',
+        'n' => '\n',
+        'r' => '\r',
+        _ => byte,
+    }
+}
+
+/// The end of the text from `at` that needs no decision: always at least one byte.
+priv fn env_plain_end(bytes: [u8], at: u64) -> u64 {
+    let end = at + 1
+    while end < bytes.len() {
+        let byte = bytes[end]
+        if byte == '\\' || byte == '\'' || byte == '"' || is_env_space(byte) { return end }
+        end += 1
+    }
+    end
+}
+
+/// The arguments of `env` with its `-S` text split into words, starting with `env` itself.
+pub fn expand_env_split(args: [str]) -> Option<Vec<str>> {
+    let .Split { word, offset } = scan_env_options(args, 0) else { return .None }
+    if word >= args.len() || offset > args[word].len() { return .None }
+    let expanded: Vec<str> = ["env"]
+    expanded.append_move(split_env_words(args[word][offset..args[word].len()]))
+    for at in word + 1..args.len() { expanded.push(args[at].clone()) }
+    .Some(expanded)
+}

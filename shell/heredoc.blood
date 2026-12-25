@@ -11,5 +11,402 @@ pub struct Masked {
 }
 
 pub fn mask_heredocs(command: str) -> Masked {
-    Masked { text: command.clone(), substitutions: [], substitution_spans: [], depth_exceeded: false }
+    let masked = Masked { text: "", substitutions: [], substitution_spans: [], depth_exceeded: false }
+    if !command.contains("<<") {
+        masked.text = command.clone()
+        return masked
+    }
+    let bytes: [u8] = command
+    let scanner = HeredocScanner { contexts: [], at_word_start: true, heredocs: [], unfinished: .None }
+    let current: u64 = 0
+    let copied: u64 = 0
+    let line_start: u64 = 0
+    while true {
+        let line_end = find_byte(bytes, line_start, '\n')
+        if current < scanner.heredocs.len() && scanner.unfinished is .None {
+            masked.text.push(command[copied..line_start])
+            masked.text.push(std.text.repeat(" ", line_end - line_start))
+            copied = line_end
+            if ends_heredoc(scanner.heredocs[current], bytes[line_start..line_end]) {
+                collect_substitutions(mut masked, command, scanner.heredocs[current])
+                current += 1
+            } else {
+                extend_body(mut scanner.heredocs[current], line_start, line_end)
+            }
+        } else {
+            scan_line(mut scanner, command[line_start..line_end])
+        }
+        if line_end == bytes.len() { break }
+        line_start = line_end + 1
+    }
+    masked.text.push(command[copied..bytes.len()])
+    if current < scanner.heredocs.len() { collect_substitutions(mut masked, command, scanner.heredocs[current]) }
+    masked
 }
+
+priv struct Heredoc {
+    delimiter: Vec<u8> = [],
+    /// Whether the delimiter has begun, even if it turns out empty.
+    begun: bool = false,
+    in_double: bool = false,
+    quoted: bool = false,
+    strip_tabs: bool,
+    body: Option<(u64, u64)> = .None,
+}
+
+priv fn ends_heredoc(heredoc: Heredoc, line: [u8]) -> bool {
+    let end = line.len()
+    if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let start: u64 = 0
+    if heredoc.strip_tabs {
+        while start < end && line[start] == '\t' { start += 1 }
+    }
+    line[start..end] == heredoc.delimiter.view_of()
+}
+
+priv fn extend_body(mut heredoc: Heredoc, line_start: u64, line_end: u64) {
+    let start = if heredoc.body is .Some(body) { body.0 } else { line_start }
+    heredoc.body = .Some((start, line_end))
+}
+
+priv fn collect_substitutions(mut masked: Masked, command: str, heredoc: Heredoc) {
+    if heredoc.quoted { return }
+    let .Some(range) = heredoc.body else { return }
+    let body: view str = command[range.0..range.1]
+    let bytes: [u8] = body
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if byte == '\\' {
+            i += 2
+        } else if byte == '`' {
+            let span = span_to(bytes, i + 1, find_closing(bytes, i + 1, '`'))
+            masked.substitutions.push(unescape_backtick(body[span.start..span.end], false))
+            masked.substitution_spans.push((range.0 + span.start, range.0 + span.end))
+            i = span.next
+        } else if byte == '$' && dollar_at(bytes, i) == .Command {
+            let .Some(span) = scan_cmd_subst(body, i + 2) else {
+                masked.depth_exceeded = true
+                return
+            }
+            masked.substitutions.push(body[span.start..span.end].clone())
+            masked.substitution_spans.push((range.0 + span.start, range.0 + span.end))
+            i = span.next
+        } else {
+            i += 1
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ContextKind { Single, AnsiSingle, Double, Backtick, Arithmetic, Parameter, Bracket, Command }
+
+/// `position.level` counts the open brackets of every kind; the rest of it is for `Command`.
+priv struct Context { kind: ContextKind, position: CommandPosition }
+
+/// Quotes, substitutions and delimiters may all span lines, so they live here between lines.
+priv struct HeredocScanner {
+    contexts: Vec<Context>,
+    at_word_start: bool,
+    heredocs: Vec<Heredoc>,
+    unfinished: Option<Heredoc>,
+}
+
+priv fn open_context(mut scanner: HeredocScanner, kind: ContextKind) {
+    let position = command_start()
+    if kind == .Arithmetic { position.level = 2 }
+    scanner.contexts.push(Context { kind, position })
+    scanner.at_word_start = kind == .Command
+}
+
+priv fn close_context(mut scanner: HeredocScanner) {
+    let count = scanner.contexts.len()
+    if count > 0 { scanner.contexts.truncate(count - 1) }
+    scanner.at_word_start = false
+}
+
+/// Closes the context if its closing byte was found, and gives where to go on.
+priv fn close_context_at(mut scanner: HeredocScanner, bytes: [u8], closing: u64) -> u64 {
+    if closing < bytes.len() { close_context(mut scanner) }
+    past(bytes, closing)
+}
+
+priv fn context_kind(scanner: HeredocScanner) -> Option<ContextKind> {
+    let count = scanner.contexts.len()
+    if count == 0 { .None } else { .Some(scanner.contexts[count - 1].kind) }
+}
+
+priv fn scan_line(mut scanner: HeredocScanner, line: str) {
+    let bytes: [u8] = line
+    let i: u64 = 0
+    if std.mem.take(mut scanner.unfinished) is .Some(heredoc) { i = read_delimiter(mut scanner, move heredoc, line, 0) }
+    if context_kind(scanner) == .Some(.Command) {
+        let top = scanner.contexts.len() - 1
+        scanner.contexts[top].position.at_command = true
+    }
+    scanner.at_word_start = true
+    while i < bytes.len() {
+        i = match context_kind(scanner) {
+            .Some(.Single) => close_context_at(mut scanner, bytes, find_byte(bytes, i, '\'')),
+            .Some(.AnsiSingle) => close_context_at(mut scanner, bytes, find_closing(bytes, i, '\'')),
+            .Some(.Backtick) => close_context_at(mut scanner, bytes, find_closing(bytes, i, '`')),
+            .Some(.Double) => scan_double_quoted(mut scanner, bytes, i),
+            .Some(.Arithmetic) => scan_brackets(mut scanner, bytes, i, .Arithmetic),
+            .Some(.Parameter) => scan_brackets(mut scanner, bytes, i, .Parameter),
+            .Some(.Bracket) => scan_brackets(mut scanner, bytes, i, .Bracket),
+            .Some(.Command) | .None => scan_code(mut scanner, line, i),
+        }
+    }
+}
+
+priv fn scan_double_quoted(mut scanner: HeredocScanner, bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() {
+        match bytes[i] {
+            '\\' => { i += 2 }
+            '"' => {
+                close_context(mut scanner)
+                return i + 1
+            }
+            '`' => {
+                open_context(mut scanner, .Backtick)
+                return i + 1
+            }
+            '$' => {
+                match dollar_at(bytes, i) {
+                    .Parameter | .Arithmetic | .Command => { return open_dollar(mut scanner, bytes, i) }
+                    .AnsiQuote | .Literal => { i += 1 }
+                }
+            }
+            _ => { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn open_dollar(mut scanner: HeredocScanner, bytes: [u8], at: u64) -> u64 {
+    match dollar_at(bytes, at) {
+        .Parameter => {
+            open_context(mut scanner, .Parameter)
+            at + 2
+        }
+        .Arithmetic => {
+            open_context(mut scanner, .Arithmetic)
+            at + 3
+        }
+        .Command => {
+            open_context(mut scanner, .Command)
+            at + 2
+        }
+        .AnsiQuote => {
+            open_context(mut scanner, .AnsiSingle)
+            at + 2
+        }
+        .Literal => at + 1,
+    }
+}
+
+priv fn change_level(mut scanner: HeredocScanner, opens: bool) {
+    let count = scanner.contexts.len()
+    if count == 0 { return }
+    let level = scanner.contexts[count - 1].position.level
+    if opens {
+        scanner.contexts[count - 1].position.level = level + 1
+    } else if level > 1 {
+        scanner.contexts[count - 1].position.level = level - 1
+    } else {
+        close_context(mut scanner)
+    }
+}
+
+/// Takes one step inside `$((..))`, `${..}` or the `[..]` of an array assignment.
+priv fn scan_brackets(mut scanner: HeredocScanner, bytes: [u8], at: u64, kind: ContextKind) -> u64 {
+    match bytes[at] {
+        '\\' => { return at + 2 }
+        '\'' => open_context(mut scanner, .Single),
+        '"' => open_context(mut scanner, .Double),
+        '`' => open_context(mut scanner, .Backtick),
+        '$' => {
+            let dollar = dollar_at(bytes, at)
+            if dollar == .Parameter && kind == .Parameter {
+                change_level(mut scanner, true)
+                return at + 2
+            }
+            if dollar != .Parameter && !(dollar == .Arithmetic && kind == .Arithmetic) {
+                return open_dollar(mut scanner, bytes, at)
+            }
+        }
+        '(' if kind == .Arithmetic => change_level(mut scanner, true),
+        '[' if kind == .Bracket => change_level(mut scanner, true),
+        ')' if kind == .Arithmetic => change_level(mut scanner, false),
+        ']' if kind == .Bracket => change_level(mut scanner, false),
+        '}' if kind == .Parameter => change_level(mut scanner, false),
+        _ => {}
+    }
+    at + 1
+}
+
+/// Reads commands, at the top or inside `$(..)`, until something else opens or the line ends.
+priv fn scan_code(mut scanner: HeredocScanner, line: str, start: u64) -> u64 {
+    let bytes: [u8] = line
+    let word_start: Option<u64> = .None
+    let i = start
+    while i < bytes.len() {
+        match bytes[i] {
+            '\\' => {
+                word_start = .None
+                scanner.at_word_start = false
+                pass_quoted(mut scanner)
+                i += 2
+            }
+            '\'' | '"' | '`' => {
+                pass_quoted(mut scanner)
+                open_context(mut scanner, if bytes[i] == '"' { .Double } else if bytes[i] == '`' { .Backtick } else { .Single })
+                return i + 1
+            }
+            '$' if dollar_at(bytes, i) != .Literal => {
+                pass_quoted(mut scanner)
+                return open_dollar(mut scanner, bytes, i)
+            }
+            '[' if !scanner.at_word_start && is_array_assignment(bytes, i) => {
+                open_context(mut scanner, .Bracket)
+                return i + 1
+            }
+            '(' if scanner.at_word_start && byte_is(bytes, i + 1, '(') => {
+                open_context(mut scanner, .Arithmetic)
+                return i + 2
+            }
+            '#' if scanner.at_word_start => { return bytes.len() }
+            ' ' | '\t' | '\r' | '|' | '&' | ';' | '(' | ')' => {
+                if word_start is .Some(from) { pass_plain_word(mut scanner, line[from..i]) }
+                word_start = .None
+                scanner.at_word_start = true
+                let count = scanner.contexts.len()
+                if count > 0 && pass_separator(mut scanner.contexts[count - 1].position, bytes, i) {
+                    close_context(mut scanner)
+                    return i + 1
+                }
+                i += separator_length(bytes, i)
+            }
+            '<' if byte_is(bytes, i + 1, '<') => {
+                if word_start is .Some(from) { pass_plain_word(mut scanner, line[from..i]) }
+                word_start = .None
+                scanner.at_word_start = false
+                i = if byte_is(bytes, i + 2, '<') { i + 3 } else { open_heredoc(mut scanner, line, i + 2) }
+            }
+            _ => {
+                if scanner.at_word_start { word_start = .Some(i) }
+                scanner.at_word_start = false
+                i += 1
+            }
+        }
+    }
+    if word_start is .Some(from) { pass_plain_word(mut scanner, line[from..bytes.len()]) }
+    i
+}
+
+priv fn pass_quoted(mut scanner: HeredocScanner) {
+    let count = scanner.contexts.len()
+    if count > 0 { pass_quoted_word(mut scanner.contexts[count - 1].position) }
+}
+
+priv fn pass_plain_word(mut scanner: HeredocScanner, word: str) {
+    let count = scanner.contexts.len()
+    if count > 0 { pass_word(mut scanner.contexts[count - 1].position, word) }
+}
+
+/// Whether the `[` at `open` belongs to `name[..]=` or `name[..]+=`.
+priv fn is_array_assignment(bytes: [u8], open: u64) -> bool {
+    let level: u64 = 1
+    let i = open + 1
+    while i < bytes.len() {
+        match bytes[i] {
+            '\\' => { i += 1 }
+            '\'' => { i = find_byte(bytes, i + 1, '\'') }
+            '"' => { i = find_closing(bytes, i + 1, '"') }
+            '[' => { level += 1 }
+            ']' => {
+                level -= 1
+                if level == 0 {
+                    return byte_is(bytes, i + 1, '=') || (byte_is(bytes, i + 1, '+') && byte_is(bytes, i + 2, '='))
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn open_heredoc(mut scanner: HeredocScanner, line: str, start: u64) -> u64 {
+    let bytes: [u8] = line
+    let strip_tabs = byte_is(bytes, start, '-')
+    let i = if strip_tabs { start + 1 } else { start }
+    while byte_is(bytes, i, ' ') || byte_is(bytes, i, '\t') { i += 1 }
+    read_delimiter(mut scanner, Heredoc { strip_tabs }, line, i)
+}
+
+/// Reads the delimiter up to where the word ends. A trailing backslash carries it to the next line.
+priv fn read_delimiter(mut scanner: HeredocScanner, move heredoc: Heredoc, line: str, start: u64) -> u64 {
+    let bytes: [u8] = line
+    let i = start
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if byte == '\\' && (i + 1 == bytes.len() || (i + 2 == bytes.len() && bytes[i + 1] == '\r')) {
+            if !heredoc.in_double { heredoc.begun = true }
+            scanner.unfinished = .Some(move heredoc)
+            return bytes.len()
+        }
+        if heredoc.in_double {
+            if byte == '"' {
+                heredoc.in_double = false
+            } else {
+                if byte == '\\' && is_escaped_in_double(bytes[i + 1]) { i += 1 }
+                heredoc.delimiter.push(bytes[i])
+            }
+            i += 1
+            continue
+        }
+        if ends_delimiter(byte) { break }
+        heredoc.begun = true
+        match byte {
+            '$' if byte_is(bytes, i + 1, '\'') => {
+                heredoc.quoted = true
+                let closing = find_closing(bytes, i + 2, '\'')
+                heredoc.delimiter.push_str(decode_escapes(line[i + 2..closing]))
+                i = past(bytes, closing)
+            }
+            '\'' => {
+                heredoc.quoted = true
+                let closing = find_byte(bytes, i + 1, '\'')
+                heredoc.delimiter.push_bytes(bytes[i + 1..closing])
+                i = past(bytes, closing)
+            }
+            '"' => {
+                heredoc.quoted = true
+                heredoc.in_double = true
+                i += 1
+            }
+            '\\' => {
+                heredoc.quoted = true
+                heredoc.delimiter.push(bytes[i + 1])
+                i += 2
+            }
+            _ => {
+                heredoc.delimiter.push(byte)
+                i += 1
+            }
+        }
+    }
+    if heredoc.begun { scanner.heredocs.push(move heredoc) }
+    i
+}
+
+priv fn ends_delimiter(byte: u8) -> bool {
+    match byte {
+        ' ' | '\t' | '\r' | ';' | '|' | '&' | '(' | ')' | '<' | '>' => true,
+        _ => false,
+    }
+}
+
+priv fn is_escaped_in_double(byte: u8) -> bool { byte == '"' || byte == '\\' || byte == '$' || byte == '`' }

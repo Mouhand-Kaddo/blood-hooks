@@ -1,0 +1,17 @@
+{
+  "blocked_command_substrings": [],
+  "protected_paths": [
+    "secrets.yaml",
+    "secrets.json"
+  ],
+  "allow_command_substrings": [],
+  "audit_log": "~/.cache/blood-hooks/audit.jsonl",
+  "audit_log_commands": false,
+  "ask_fallback": "deny",
+  "trusted_roots": [
+    "~/Projects",
+    "~/work_projects",
+    "~/.t3/worktrees",
+    "~/.t3/scratch"
+  ]
+}

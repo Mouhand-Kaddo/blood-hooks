@@ -1,0 +1,85 @@
+namespace blood_hooks.shell
+
+priv fn body_of(text: str, found: Option<Span>) -> str {
+    if found is .Some(span) { "${text[span.start..span.end]}|${text[span.next..text.len()]}" } else { "too deep" }
+}
+
+priv fn command_body(text: str) -> str { body_of(text, scan_cmd_subst(text, 0)) }
+
+priv fn arithmetic_body(text: str) -> str { body_of(text, scan_arith_subst(text, 0)) }
+
+priv fn decoded(text: str) -> str {
+    let found = decode_ansi_c(text, 0)
+    "${found.text}|${text[found.next..text.len()]}"
+}
+
+test "a command substitution ends at its own parenthesis" {
+    assert command_body("a (b) c) rest") == "a (b) c| rest"
+    assert command_body("echo ')' \")\" \\) $$')\\'') rest") == "echo ')' \")\" \\) $$')\\''| rest"
+    assert command_body("echo $${x:-)} ; ls)\"") == "echo $${x:-)} ; ls|\""
+    assert command_body("echo $$((case + in)))\" ; ls") == "echo $$((case + in))|\" ; ls"
+    assert command_body("echo `)`) x") == "echo `)`| x"
+    assert command_body("a # )\nb) x") == "a # )\nb| x"
+    assert command_body("a#) x") == "a#| x"
+    assert command_body("é \\é) é") == "é \\é| é"
+}
+
+test "case patterns close nothing" {
+    assert command_body("case case in a|case) ls ;; esac)x") == "case case in a|case) ls ;; esac|x"
+    assert command_body("case esac in (esac) ls ;; esac)x") == "case esac in (esac) ls ;; esac|x"
+    assert command_body("case in in esac)x") == "case in in esac|x"
+    assert command_body("case `echo x` in x) ls ;; esac)x") == "case `echo x` in x) ls ;; esac|x"
+    assert command_body("case \\x in x) a ;& y) b ;;& z) c;; esac)x") == "case \\x in x) a ;& y) b ;;& z) c;; esac|x"
+    assert command_body("if case a in a) b;; esac; then c; fi)x") == "if case a in a) b;; esac; then c; fi|x"
+    assert command_body("echo case a in a) b") == "echo case a in a| b"
+}
+
+test "an unclosed substitution runs to the end" {
+    assert command_body("a \"b)") == "a \"b)|"
+    assert command_body("a \\") == "a \\|"
+    assert command_body("") == "|"
+    assert arithmetic_body("1 + 2)") == "1 + 2)|"
+    assert body_of("a\\`b", scan_backtick_subst("a\\`b", 0)) == "a\\`b|"
+}
+
+test "arithmetic ends at the second closing parenthesis" {
+    assert arithmetic_body("1 << (2 + 3))) x") == "1 << (2 + 3))| x"
+    assert arithmetic_body("1 << \"2))\" + $$(a)))x") == "1 << \"2))\" + $$(a))|x"
+}
+
+test "a backtick substitution skips escaped backticks" {
+    assert body_of("echo \\`a\\`` b", scan_backtick_subst("echo \\`a\\`` b", 0)) == "echo \\`a\\`| b"
+    assert unescape_backtick("echo \\`a\\` \\$$x \\\\ \\\" \\é", false) == "echo `a` $$x \\ \\\" \\é"
+    assert unescape_backtick("\\\"a\\\"\\", true) == "\"a\"\\"
+}
+
+test "nesting is followed twelve levels down and refused after that" {
+    let twelve = "${std.text.repeat("$$(", 12)}a${std.text.repeat(")", 12)}"
+    assert scan_cmd_subst("$twelve)", 0) is .Some(_)
+    assert scan_cmd_subst("$$($twelve))", 0) is .None
+    assert scan_arith_subst("\"$${$twelve}\"))", 0) is .None
+    assert scan_cmd_subst(std.text.repeat("$$(", 250), 0) is .None
+}
+
+test "ANSI-C escapes decode like Bash" {
+    assert decoded("\\x6cs' x") == "ls| x"
+    assert decoded("E\\x4fF'") == "EOF|"
+    assert decoded("\\a\\b\\e\\E\\f\\n\\r\\t\\v\\\\\\'\\\"\\?'") == "\u{7}\u{8}\u{1b}\u{1b}\u{c}\n\r\t\u{b}\\'\"?|"
+    assert decoded("\\101\\1011\\777\\8'") == "AA1\u{ff}\\8|"
+    assert decoded("\\u00e9\\U1F980\\ud800\\U110000\\u\\xg'") == "é🦀\\ud800\\U110000\\u\\xg|"
+    assert decoded("\\é\\q é") == "\\é\\q é|"
+}
+
+test "a NUL ends the decoded text but not the quoting" {
+    assert decoded("EOF\\x00extra'x") == "EOF|x"
+    assert decoded("a\\0b'x") == "a|x"
+    assert decoded("a\\c@b'x") == "a|x"
+    assert decoded("a\u{0}b'x") == "a|x"
+}
+
+test "control escapes take a whole character" {
+    assert decoded("\\ca\\cA'") == "\u{1}\u{1}|"
+    assert decoded("\\c\\\\z'") == "\u{1c}z|"
+    assert decoded("\\cé!'") == "\u{83}!|"
+    assert decoded("\\c' ; ls") == "\\c| ; ls"
+}

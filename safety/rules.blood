@@ -14,12 +14,63 @@ pub struct Rules {
 @derive(Show)
 pub struct BadRules { pub message: str }
 
+/// Reads `explicit_path`, which must hold valid rules, or else the user's own file, which may be missing or broken.
 pub fn Rules.load(explicit_path: Option<str>) -> Rules needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { BadRules } {
-    Rules {}
+    if explicit_path is .Some(path) { return read_rules(path, "config ")? }
+    let .Some(path) = default_rules_path() else { return Rules {} }
+    try { read_rules(path, "")? } catch {
+        BadRules { message } => {
+            if is_reachable(path) { std.sys.Stdio.eprintln("blood-hooks: warning: $message; using defaults") }
+            Rules {}
+        }
+    }
 }
 
-pub fn Rules.ask_allows(rules: Rules) -> bool { false }
+priv fn read_rules(path: str, kind: str) -> Rules needs { std.sys.Fs } fails { BadRules } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: cause, .. } => fail BadRules { message: "failed to read $kind'$path': $cause" }
+        std.Malformed { .. } => fail BadRules { message: "failed to read $kind'$path': stream did not contain valid UTF-8" }
+    }
+    try { std.json.decode<Rules>(raw)? } catch {
+        std.json.Bad { .. } => fail BadRules { message: "invalid JSON in $kind'$path'" }
+    }
+}
 
-pub fn Rules.trusts(rules: Rules, repo: str) -> bool needs { std.sys.Fs, std.sys.Env } { false }
+priv fn default_rules_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(config) {
+        return .Some(join_path(config, "blood-hooks/rules.json"))
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some(join_path(home, ".config/blood-hooks/rules.json"))
+}
 
-pub fn expand_tilde(path: str) -> str needs { std.sys.Env } { path.clone() }
+/// Whether something other than a dangling link stands at `path`.
+priv fn is_reachable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn Rules.ask_allows(rules: Rules) -> bool {
+    if rules.ask_fallback is .Some(fallback) { std.text.eq_ignore_ascii_case(fallback, "allow") } else { false }
+}
+
+/// Whether `repo` lies in one of the trusted roots.
+pub fn Rules.trusts(rules: Rules, repo: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if rules.trusted_roots.is_empty() { return false }
+    let .Some(physical_repo) = canonical_path(repo) else { return false }
+    for root in rules.trusted_roots {
+        if root.is_empty() { continue }
+        if canonical_path(expand_tilde(root)) is .Some(physical_root) && is_within(physical_repo, physical_root) { return true }
+    }
+    false
+}
+
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if !path.starts_with("~/") { return path.clone() }
+    let .Some(home) = std.sys.Env.var("HOME") else { return path.clone() }
+    join_path(home, path[2..path.len()])
+}

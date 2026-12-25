@@ -1,4 +1,62 @@
 namespace blood_hooks.wait
 
-/// Denies Claude's main agent a long foreground `sleep`.
-pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decision> { .None }
+priv const LONGEST_FOREGROUND_SLEEP_SECONDS: f64 = 30.0
+
+/// Denies Claude's main agent a long foreground `sleep`, because it is woken when its background tasks exit.
+pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decision> {
+    if !(event.agent is .Claude) || event.from_subagent || !(event.tool_kind is .Shell) { return .None }
+    let .Some(command) = event.command else { return .None }
+    if !command.contains("sleep") { return .None }
+    let sleep = leading_sleep(command)?
+    if !(sleep.seconds >= LONGEST_FOREGROUND_SLEEP_SECONDS) || runs_in_background(event.tool_input) { return .None }
+    .Some(.Deny {
+        reason: "A foreground `sleep ${sleep.spelled}` holds this turn while the work it waits for may already be done. To wait for a command you started with run_in_background, end your turn: you are woken the moment it exits. To wait for a condition, use Monitor with an until-loop.",
+    })
+}
+
+priv fn runs_in_background(tool_input: str) -> bool {
+    let input = std.json.Doc.parse(tool_input) ?? std.json.Doc.new()
+    let .Some(flag) = input.root().get("run_in_background") else { return false }
+    flag.as_bool() ?? false
+}
+
+priv struct Sleep { priv spelled: str, priv seconds: f64 }
+
+priv fn leading_sleep(command: str) -> Option<Sleep> {
+    for pipeline in blood_hooks.shell.parse(command) {
+        let tokens = pipeline.commands.get_view(0)?.tokens
+        let .Some(at) = blood_hooks.shell.program_index(tokens) else { continue }
+        match blood_hooks.shell.basename(tokens[at]) {
+            "cd" | "export" => {}
+            "sleep" => return total_sleep(tokens[at + 1..tokens.len()]),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn total_sleep(durations: [str]) -> Option<Sleep> {
+    let sleep = Sleep { spelled: "", seconds: 0.0 }
+    for i in 0..durations.len() {
+        let seconds = duration_seconds(durations[i])?
+        if i > 0 { sleep.spelled.push(" ") }
+        sleep.spelled.push(durations[i])
+        sleep.seconds += seconds
+    }
+    .Some(move sleep)
+}
+
+priv fn duration_seconds(duration: str) -> Option<f64> {
+    let bytes: [u8] = duration
+    if bytes.len() == 0 { return .None }
+    let unit: Option<f64> = match bytes[bytes.len() - 1] {
+        's' => .Some(1.0),
+        'm' => .Some(60.0),
+        'h' => .Some(3600.0),
+        'd' => .Some(86400.0),
+        _ => .None,
+    }
+    let digits = if unit is .Some(_) { bytes.len() - 1 } else { bytes.len() }
+    let number = try { std.num.parse_f64(duration[0..digits])? } catch { std.Malformed { .. } => return .None }
+    if number.is_finite() { .Some(number * (unit ?? 1.0)) } else { .None }
+}

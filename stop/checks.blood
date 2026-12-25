@@ -1,0 +1,336 @@
+namespace blood_hooks.stop
+
+/// A formatter or linter the repository is set up for. `program` is `.None` when it is not installed.
+priv struct Check {
+    name: str,
+    program: Option<str>,
+    args: Vec<str>,
+    files: Vec<str>,
+}
+
+@derive(Copy, Eq)
+priv enum Language { Python, JavaScript, Go, Rust }
+
+priv fn language_of(path: view str) -> Option<Language> { language_of_extension(std.path.extension_view(path)?) }
+
+priv fn language_of_extension(extension: view str) -> Option<Language> {
+    match extension {
+        "py" | "pyi" => .Some(.Python),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => .Some(.JavaScript),
+        "go" => .Some(.Go),
+        "rs" => .Some(.Rust),
+        _ => .None,
+    }
+}
+
+priv fn plan_checks(root: str, files: Vec<str>, fix: bool) -> Vec<Check> needs { std.sys.Fs, std.sys.Env } {
+    let python: Vec<str> = []
+    let javascript: Vec<str> = []
+    let go: Vec<str> = []
+    let rust: Vec<str> = []
+    for file in files {
+        match language_of(file) {
+            .Some(.Python) => python.push(file.clone()),
+            .Some(.JavaScript) => javascript.push(file.clone()),
+            .Some(.Go) => go.push(file.clone()),
+            .Some(.Rust) => if has_cargo_manifest(root, file) { rust.push(file.clone()) },
+            .None => {},
+        }
+    }
+    let checks: Vec<Check> = []
+    if !python.is_empty() && uses_ruff(root) {
+        checks.push(find_check(root, "ruff format", if fix { ["format", "--"] } else { ["format", "--no-cache", "--check", "--"] }, python))
+        checks.push(find_check(root, "ruff check", if fix {
+            ["check", "--fix", "--output-format", "concise", "--"]
+        } else {
+            ["check", "--no-cache", "--no-fix", "--output-format", "concise", "--"]
+        }, python))
+    }
+    if !javascript.is_empty() { plan_javascript(mut checks, root, javascript, fix) }
+    if !go.is_empty() && is_present(std.path.join(root, "go.mod")) {
+        checks.push(find_check(root, "gofmt", [if fix { "-w" } else { "-l" }, "--"], go))
+        checks.push(find_check(root, "go vet", ["vet"], go_packages(go)))
+    }
+    if !rust.is_empty() { checks.push(find_check(root, "rustfmt", [], rust)) }
+    checks
+}
+
+priv fn uses_ruff(root: str) -> bool needs { std.sys.Fs } {
+    is_present(std.path.join(root, "ruff.toml"))
+        || is_present(std.path.join(root, ".ruff.toml"))
+        || file_contains(std.path.join(root, "pyproject.toml"), "[tool.ruff")
+}
+
+priv fn plan_javascript(mut checks: Vec<Check>, root: str, files: Vec<str>, fix: bool) needs { std.sys.Fs, std.sys.Env } {
+    if is_present(std.path.join(root, "biome.json")) || is_present(std.path.join(root, "biome.jsonc")) {
+        checks.push(find_check(root, "biome", if fix {
+            ["check", "--write", "--diagnostic-level=error", "--"]
+        } else {
+            ["check", "--diagnostic-level=error", "--"]
+        }, files))
+        return
+    }
+    let entries = std.sys.Fs.list(root) ?? []
+    let manifest = std.path.join(root, "package.json")
+    if has_prefix(entries, ".prettierrc") || has_prefix(entries, "prettier.config.") || file_contains(manifest, "\"prettier\"") {
+        checks.push(find_check(root, "prettier", [if fix { "--write" } else { "--check" }, "--ignore-unknown", "--"], files))
+    }
+    if has_prefix(entries, "eslint.config.") || has_prefix(entries, ".eslintrc") || file_contains(manifest, "\"eslintConfig\"") {
+        checks.push(find_check(root, "eslint", if fix { ["--fix", "--quiet", "--"] } else { ["--quiet", "--"] }, files))
+    }
+}
+
+priv fn has_prefix(entries: Vec<std.sys.DirEntry>, prefix: str) -> bool {
+    for entry in entries {
+        if entry.name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn go_packages(files: Vec<str>) -> Vec<str> {
+    let packages: Vec<str> = []
+    for file in files {
+        let package = "./${std.path.parent_view(file) ?? ""}"
+        if !packages.contains(package) { packages.push(package) }
+    }
+    packages.sort()
+    packages
+}
+
+priv fn find_check(root: str, name: str, move args: Vec<str>, files: Vec<str>) -> Check needs { std.sys.Fs, std.sys.Env } {
+    let program = name.split(" ")[0]
+    let may_be_local = !(program is "go" | "gofmt" | "rustfmt")
+    Check { name: name.clone(), program: find_program(root, program, may_be_local), args, files: files.clone() }
+}
+
+priv fn find_program(root: str, name: str, may_be_local: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if may_be_local {
+        let local_dirs: [str; 2] = [".venv/bin", "node_modules/.bin"]
+        for dir in local_dirs {
+            let candidate = std.path.join(std.path.join(root, dir), name)
+            if is_file(candidate) { return .Some(candidate) }
+        }
+    }
+    let search_path = std.sys.Env.var("PATH")?
+    for dir in std.path.split_paths(search_path) {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if is_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn run_check(check: Check, program: str, root: str, fix: bool) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if check.name == "rustfmt" { return format_rust_files(program, root, check.files, fix)? }
+    let command = std.sys.command(program)
+    std.sys.in_dir(mut command, root)
+    for arg in check.args { command.args.push(arg.clone()) }
+    for file in check.files { command.args.push(file.clone()) }
+    let output = try { std.sys.run_bytes(command, 0)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "${check.name}: $kind" },
+    }
+    let shown = combined_output(output.stdout, output.stderr)
+    if output.status != .Code(0) {
+        fail Problem { message: if shown.is_empty() { "${check.name} failed (${exit_text(output.status)})" } else { shown } }
+    }
+    if check.name == "gofmt" && !fix && !shown.is_empty() { fail Problem { message: "Needs formatting:\n$shown" } }
+}
+
+priv fn combined_output(stdout: Vec<u8>, stderr: Vec<u8>) -> str {
+    let shown = std.sys.decode_utf8_lossy(stdout)
+    if !stderr.is_empty() {
+        if !shown.is_empty() && !shown.ends_with("\n") { shown.push("\n") }
+        shown.push(std.sys.decode_utf8_lossy(stderr))
+    }
+    std.text.trim(shown)
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number${signal_name(number)}",
+        .Unknown => "unknown exit status",
+    }
+}
+
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1 => " (SIGHUP)",
+        2 => " (SIGINT)",
+        6 => " (SIGABRT)",
+        9 => " (SIGKILL)",
+        11 => " (SIGSEGV)",
+        13 => " (SIGPIPE)",
+        15 => " (SIGTERM)",
+        _ => "",
+    }
+}
+
+priv fn format_rust_files(rustfmt: str, root: str, files: Vec<str>, fix: bool) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let problems: Vec<str> = []
+    for file in files {
+        try { format_rust_file(rustfmt, root, file, fix)? } catch { Problem { message } => problems.push(message) }
+    }
+    if !problems.is_empty() { fail Problem { message: std.text.join(problems, "\n") } }
+}
+
+priv fn format_rust_file(rustfmt: str, root: str, file: str, fix: bool) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let path = std.path.join(root, file)
+    try {
+        if !is_plain_file(path) { fail Problem { message: "$file: no longer a regular file" } }
+        let original = std.sys.Fs.read(path)?
+        let formatted = rustfmt_output(rustfmt, root, file, original)?
+        if std.bytes.eq(formatted, original) { return }
+        if formatted.is_empty() {
+            if is_blank(original) { return }
+            fail Problem { message: "$file: rustfmt produced no output" }
+        }
+        if !fix { fail Problem { message: "$file: rustfmt would reformat this file" } }
+        if !std.bytes.eq(std.sys.Fs.read(path)?, original) { fail Problem { message: "$file: changed during formatting" } }
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, formatted)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$file: $kind" },
+        Problem { message } => fail Problem { message },
+    }
+}
+
+priv fn rustfmt_output(rustfmt: str, root: str, file: str, source: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let command = std.sys.command(rustfmt)
+    if cargo_edition(root, file) is .Some(edition) {
+        command.args.push("--edition")
+        command.args.push(edition)
+    }
+    let path = std.path.join(root, file)
+    if std.path.parent_view(path) is .Some(dir) { command.cwd = dir.to_owned() }
+    let child = std.sys.spawn_stdin(command)?
+    let formatted = std.bytes.Bytes.with_capacity(source.len)
+    let complaint = std.bytes.Bytes.new()
+    let sent = try {
+        child.write_all(source)?
+        child.close_stdin()
+        while child.read_some(mut formatted)? > 0 {}
+        while child.read_stderr_some(mut complaint)? > 0 {}
+    }
+    if sent is .Err(problem) {
+        child.abort()
+        fail std.sys.IoError { kind: problem.kind, path: file.clone() }
+    }
+    let status = child.close_exit()?
+    if status == .Code(0) { return formatted }
+    let shown = combined_output(formatted.into_vec(), complaint.into_vec()).replace("<stdin>", file)
+    fail Problem { message: if shown.is_empty() { "$file: rustfmt failed" } else { shown } }
+}
+
+priv fn is_blank(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if !std.text.is_ascii_space(byte) { return false }
+    }
+    true
+}
+
+priv fn has_cargo_manifest(root: str, file: str) -> bool needs { std.sys.Fs } {
+    for dir in dirs_up_to_root(root, file) {
+        if is_file(std.path.join(dir, "Cargo.toml")) { return true }
+    }
+    false
+}
+
+priv fn cargo_edition(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs_up_to_root(root, file) {
+        if parse_edition(std.sys.Fs.read_text(std.path.join(dir, "Cargo.toml")) ?? "") is .Some(edition) { return .Some(edition) }
+    }
+    .None
+}
+
+priv fn dirs_up_to_root(root: str, file: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let relative = file.clone()
+    while std.path.parent_view(relative) is .Some(parent) {
+        if parent.is_empty() || parent == "/" || parent == "." { break }
+        let above = parent.to_owned()
+        dirs.push(std.path.join(root, above))
+        relative = above
+    }
+    dirs.push(root.clone())
+    dirs
+}
+
+priv fn parse_edition(manifest: str) -> Option<str> {
+    for line in manifest.lines() {
+        let code = line.split("#")[0]
+        let equals = code.find("=") ?? code.len()
+        if equals == code.len() || std.text.trim_view(code[0..equals]) != "edition" { continue }
+        let edition = unquoted(code[equals + 1..code.len()])
+        if edition is "2015" | "2018" | "2021" | "2024" { return .Some(edition) }
+    }
+    .None
+}
+
+priv fn unquoted(value: view str) -> str {
+    let bytes: [u8] = value
+    let start: u64 = 0
+    let end = bytes.len
+    while start < end && is_space_or_quote(bytes[start]) { start += 1 }
+    while end > start && is_space_or_quote(bytes[end - 1]) { end -= 1 }
+    value[start..end].clone()
+}
+
+priv fn is_space_or_quote(byte: u8) -> bool { byte == '"' || byte == '\'' || std.text.is_ascii_space(byte) }
+
+/// Changes whenever a checked file, a tool or its configuration does. `.None` when that cannot be told.
+priv fn fingerprint(root: str, changes: Changes, plan: Vec<Check>, fix: bool) -> Option<str> needs { std.sys.Fs } {
+    let seen = std.bytes.Bytes.new()
+    seen.push_str("v2:$fix:${changes.head ?? ""}\0")
+    for file in changes.deleted {
+        seen.push_str(file)
+        seen.push_byte(0)
+    }
+    for file in changes.files {
+        seen.push_byte(if changes.untracked.contains(file) { 1 } else { 0 })
+        push_identity(mut seen, std.path.join(root, file))?
+    }
+    for check in plan {
+        seen.push_str(check.name)
+        push_identity(mut seen, check.program?)?
+    }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if configures_tools(entry.name) { push_identity(mut seen, std.path.join(root, entry.name))? }
+    }
+    .Some(blood_hooks.host.fnv1a_hex(seen))
+}
+
+priv fn push_identity(mut seen: std.bytes.Bytes, path: str) -> Option<()> needs { std.sys.Fs } {
+    let found = follow(path)?
+    seen.push_str(path)
+    seen.push_u64_le(found.inode)
+    seen.push_u64_le(found.len)
+    seen.push_u64_le(found.changed.ns.to_u64())
+    .Some(())
+}
+
+priv fn configures_tools(name: str) -> bool {
+    if name is "package.json" | "go.mod" | "go.sum" | ".editorconfig" { return true }
+    name.ends_with(".toml")
+        || name.starts_with(".eslint")
+        || name.starts_with("eslint.config.")
+        || name.starts_with(".prettier")
+        || name.starts_with("prettier.config.")
+        || name.starts_with("biome.json")
+}
+
+priv fn follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_present(path: str) -> bool needs { std.sys.Fs } { follow(path).is_some() }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if follow(path) is .Some(found) { found.kind is .File } else { false } }
+
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn file_contains(path: str, needle: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").contains(needle) }

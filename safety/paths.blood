@@ -1,0 +1,96 @@
+namespace blood_hooks.safety
+
+/// One component of a path: the root `/`, a name, `..`, or a leading `.`.
+@derive(Copy)
+priv struct PathPart { start: u64, end: u64 }
+
+/// The first component at or after `from`. Repeated separators and every `.` but a leading one are skipped.
+priv fn next_part(path: str, from: u64) -> Option<PathPart> {
+    let bytes: [u8] = path
+    if from == 0 && is_absolute(path) { return .Some(PathPart { start: 0, end: 1 }) }
+    let at = from
+    while at < bytes.len() {
+        let start = at
+        while at < bytes.len() && bytes[at] != '/' { at += 1 }
+        if is_part(bytes, start, at) { return .Some(PathPart { start, end: at }) }
+        at += 1
+    }
+    .None
+}
+
+priv fn last_part(path: str) -> Option<PathPart> {
+    let bytes: [u8] = path
+    let end = bytes.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && bytes[start - 1] != '/' { start -= 1 }
+        if is_part(bytes, start, end) { return .Some(PathPart { start, end }) }
+        if start == 0 { break }
+        end = start - 1
+    }
+    if is_absolute(path) { .Some(PathPart { start: 0, end: 1 }) } else { .None }
+}
+
+priv fn is_part(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end || end > bytes.len() { return false }
+    let is_dot = end - start == 1 && bytes[start] == '.'
+    !is_dot || start == 0
+}
+
+priv fn is_absolute(path: str) -> bool { path.starts_with("/") }
+
+/// The last component, unless it is the root, `.` or `..`.
+priv fn file_name(path: str) -> Option<view str> {
+    let .Some(part) = last_part(path) else { return .None }
+    let name: view str = path[part.start..part.end]
+    if name == "/" || name == "." || name == ".." { .None } else { .Some(name) }
+}
+
+/// Everything before the last component. The root and the empty path have none.
+priv fn parent_path(path: str) -> Option<view str> {
+    let .Some(part) = last_part(path) else { return .None }
+    if part.start == 0 && is_absolute(path) { return .None }
+    let end = if last_part(path[0..part.start]) is .Some(before) { before.end } else { 0 }
+    .Some(path[0..end])
+}
+
+/// `child` as seen from `base`. An absolute `child` stands alone, and an empty one leaves a trailing `/`.
+priv fn join_path(base: str, child: str) -> str {
+    let joined = std.text.with_capacity(base.len() + child.len() + 1)
+    if !is_absolute(child) {
+        joined.push(base)
+        if !base.is_empty() && !base.ends_with("/") { joined.push("/") }
+    }
+    joined.push(child)
+    joined
+}
+
+/// Whether `path` is `prefix` or lies below it, component by component.
+priv fn is_within(path: str, prefix: str) -> bool { end_of_prefix(path, prefix) is .Some(_) }
+
+priv fn is_same_path(path: str, other: str) -> bool {
+    let .Some(end) = end_of_prefix(path, other) else { return false }
+    next_part(path, end) is .None
+}
+
+priv fn end_of_prefix(path: str, prefix: str) -> Option<u64> {
+    let path_at: u64 = 0
+    let prefix_at: u64 = 0
+    while next_part(prefix, prefix_at) is .Some(wanted) {
+        let .Some(found) = next_part(path, path_at) else { return .None }
+        if path[found.start..found.end] != prefix[wanted.start..wanted.end] { return .None }
+        path_at = found.end
+        prefix_at = wanted.end
+    }
+    .Some(path_at)
+}
+
+/// The physical path of something that exists, with every symbolic link followed.
+priv fn canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let resolved = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.exists(resolved)? { .Some(resolved) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}

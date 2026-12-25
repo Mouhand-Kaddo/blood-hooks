@@ -5,32 +5,170 @@ pub service Owner {
     fn effective_user() -> u32;
     fn of_open_file(fd: std.os.Fd) -> Option<u32>;
     fn of_path(path: str) -> Option<u32>;
+    /// Takes every permission on the open file away from everyone but its owner.
+    fn make_private(_fd: std.os.Fd) {}
 }
 
-pub layer Owner.Live: Owner {
-    fn effective_user() -> u32 { 0 }
-    fn of_open_file(fd: std.os.Fd) -> Option<u32> { .None }
-    fn of_path(path: str) -> Option<u32> { .None }
+pub extern service UserIds {
+    fn geteuid() -> u32 = "geteuid";
 }
 
-pub fn abbreviate_oid(head: str, max_len: u64) -> Option<str> { .None }
+pub layer Owner.Live: Owner needs { UserIds, std.os.Libc, std.sys.FsSys } {
+    fn effective_user() -> u32 { UserIds.geteuid() }
+    fn of_open_file(fd: std.os.Fd) -> Option<u32> {
+        try { .Some(std.sys.stat_uid(fd.fstat()?)) } catch { std.os.Errno { .. } => .None }
+    }
+    fn of_path(path: str) -> Option<u32> {
+        try { .Some(std.sys.stat_uid(std.os.lstat(path)?)) } catch { std.os.Errno { .. } => .None }
+    }
+    fn make_private(fd: std.os.Fd) {
+        let _ = std.sys.FsSys.fchmod(fd.borrow().raw_fd(), OWNER_READS_AND_WRITES) ?? 0
+    }
+}
+
+/// What `Owner.Live` needs beside it in a `provide`.
+pub bundle OwnerCalls = { UserIds, std.os.Libc, std.sys.FsSys }
+
+priv const OWNER_READS_AND_WRITES: u32 = 0o600
+priv const OWNER_ONLY_DIR: u32 = 0o700
+priv const WRITABLE_BY_OTHERS: u16 = 0o022
+
+pub fn abbreviate_oid(head: str, max_len: u64) -> Option<str> {
+    let oid = std.text.trim_view(head)
+    let digits: [u8] = oid
+    if digits.len() < 7 || digits.len() > 64 { return .None }
+    for digit in digits {
+        if !std.text.is_ascii_hexdigit(digit) { return .None }
+    }
+    .Some(oid[0..std.num.min(digits.len(), max_len)].clone())
+}
 
 pub struct GitState { pub root: str, pub head: str, pub index_mtime: u64 }
 
 /// Reads the repository around `start` from its files, without running git.
-pub fn inspect_git(start: str) -> GitState needs { std.sys.Fs } { GitState { root: start.clone(), head: "none", index_mtime: 0 } }
+pub fn inspect_git(start: str) -> GitState needs { std.sys.Fs } {
+    loop (dir: str = start.clone()) {
+        let dot_git = std.path.join(dir, ".git")
+        if follow(dot_git) is .Some(found) {
+            let git_dir = if found.kind is .Dir { dot_git.clone() } else { linked_git_dir(dir, dot_git) ?? dot_git.clone() }
+            let head = read_text(std.path.join(git_dir, "HEAD")) ?? ""
+            break GitState {
+                root: dir.clone(),
+                head: std.text.trim(head),
+                index_mtime: modified_seconds(std.path.join(git_dir, "index")),
+            }
+        }
+        let parent = try { std.path.parent(dir)? } catch {
+            NotFound {} => break GitState { root: start.clone(), head: "none", index_mtime: 0 }
+        }
+        continue(move parent)
+    }
+}
 
-pub fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs, Owner } { false }
+priv fn follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
 
-pub fn is_private_file(path: str) -> bool needs { std.sys.Fs, Owner } { false }
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
 
-pub fn write_private_file(dir: str, target: str, content: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Owner } { false }
+priv fn linked_git_dir(dir: str, dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let link = read_text(dot_git)?
+    let line = std.text.trim_view(link)
+    let label = "gitdir:"
+    if !line.starts_with(label) { return .None }
+    let target = std.text.trim(line[label.len()..line.len()])
+    .Some(std.path.join(dir, target))
+}
 
-pub fn append_private_lines(path: str, lines: [str]) -> bool needs { std.sys.Fs, Owner } { false }
+priv fn modified_seconds(path: str) -> u64 needs { std.sys.Fs } {
+    match follow(path) {
+        .Some(found) => (std.num.max(found.modified.ns, 0) / 1_000_000_000).to_u64(),
+        .None => 0,
+    }
+}
 
-pub fn cache_dir() -> str needs { std.sys.Env, Owner } { "" }
+pub fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs, Owner } {
+    if lstat(dir) is .None { create_private_dirs(dir) }
+    belongs_to_user_alone(dir, .Dir)
+}
+
+pub fn is_private_file(path: str) -> bool needs { std.sys.Fs, Owner } { belongs_to_user_alone(path, .File) }
+
+priv fn lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn belongs_to_user_alone(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs, Owner } {
+    let .Some(found) = lstat(path) else { return false }
+    found.kind == kind && found.mode & WRITABLE_BY_OTHERS == 0 && Owner.of_path(path) == .Some(Owner.effective_user())
+}
+
+priv fn create_private_dirs(dir: str) needs { std.sys.Fs } {
+    if std.path.parent_view(dir) is .Some(parent) {
+        if parent.len() > 0 && lstat(parent) is .None { create_private_dirs(parent) }
+    }
+    std.sys.Fs.create_dir_mode(dir, OWNER_ONLY_DIR) ?? ()
+}
+
+pub fn write_private_file(dir: str, target: str, content: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Owner } {
+    if !ensure_private_dir(dir) { return false }
+    let draft = std.path.join(dir, ".tmp-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(draft), .CreateNew, OWNER_READS_AND_WRITES)?
+        errdefer remove_quietly(draft)
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, content)?
+        Owner.make_private(fd)
+        std.sys.Fs.rename(draft, target)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Appends each of `lines` with a newline, creating the file for this user alone. It refuses a symlink
+/// and a file that someone else owns or can write.
+pub fn append_private_lines(path: str, lines: [str]) -> bool needs { std.sys.Fs, Owner } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if parent.len() > 0 && !ensure_private_dir(parent) { return false }
+    }
+    let text = std.bytes.Bytes.new()
+    for line in lines {
+        text.push_str(line)
+        text.push_byte('\n')
+    }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, OWNER_READS_AND_WRITES)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let opened = std.sys.Fs.stat_fd(fd)?
+        if !(opened.kind is .File) || opened.mode & WRITABLE_BY_OTHERS != 0 { return false }
+        if Owner.of_open_file(fd) != .Some(Owner.effective_user()) { return false }
+        Owner.make_private(fd)
+        std.sys.Fs.lock(fd, .Exclusive) ?? ()
+        let end = std.sys.Fs.size(fd)?
+        let _ = std.sys.Fs.write_at(fd, end, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn cache_dir() -> str needs { std.sys.Env, Owner } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(cache) {
+        if cache.len() > 0 { return std.path.join(cache, "blood-hooks") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) { return std.path.join(home, ".cache/blood-hooks") }
+    let temporary = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    std.path.join(temporary, "blood-hooks-cache-${Owner.effective_user()}")
+}
 
 @overflow(wrap)
-pub fn fnv1a_extend(hash: u64, bytes: [u8]) -> u64 { hash }
+pub fn fnv1a_extend(hash: u64, bytes: [u8]) -> u64 {
+    let extended = hash
+    for byte in bytes { extended = (extended ^ byte.to_u64()) * 0x100000001b3 }
+    extended
+}
 
-pub fn fnv1a_hex(bytes: [u8]) -> str { "" }
+pub fn fnv1a_hex(bytes: [u8]) -> str { std.text.fmt_hex_u64(fnv1a_extend(0xcbf29ce484222325, bytes), 16) }

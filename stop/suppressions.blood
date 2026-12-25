@@ -1,0 +1,202 @@
+namespace blood_hooks.stop
+
+/// Fails with every error suppression the changes add. One that only moved is not new.
+priv fn check_suppressions(root: str, changes: Changes) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let search = SuppressionSearch { fresh: [], removed: Map.new() }
+    if changes.head is .Some(head) {
+        let tracked = [file.clone() for file in changes.files if !changes.untracked.contains(file)]
+        for file in changes.deleted { tracked.push(file.clone()) }
+        if !tracked.is_empty() { read_diff(mut search, tracked_diff(root, head, tracked)?) }
+    }
+    for file in changes.files {
+        if changes.head.is_some() && !changes.untracked.contains(file) { continue }
+        let source = try { std.sys.Fs.read_text(std.path.join(root, file))? } catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "$file: $kind" },
+            std.Malformed { .. } => fail Problem { message: "$file: stream did not contain valid UTF-8" },
+        }
+        read_new_file(mut search, file, source)
+    }
+    if !search.fresh.is_empty() { fail Problem { message: std.text.join(search.fresh, "\n") } }
+}
+
+priv struct SuppressionSearch {
+    fresh: Vec<str>,
+    /// Suppressing lines of deleted files, which a new file may have taken over.
+    removed: Map<str, u64>,
+}
+
+priv fn tracked_diff(root: str, head: str, files: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = [
+        "-c", "diff.noprefix=false",
+        "-c", "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--output-indicator-new=>",
+        "--output-indicator-old=<",
+        "-U0",
+        head.clone(),
+        "--",
+    ]
+    let command = git(root, args)
+    for file in files { command.args.push(file.clone()) }
+    let output = try { std.sys.run_bytes(command, 0)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "git diff: $kind" },
+    }
+    if output.status != .Code(0) { fail Problem { message: "git diff failed (${exit_text(output.status)})" } }
+    std.sys.decode_utf8_lossy(output.stdout)
+}
+
+priv fn read_diff(mut search: SuppressionSearch, diff: str) {
+    let bytes: [u8] = diff
+    let file = ""
+    let file_deleted = false
+    let hunk: Map<str, u64> = Map.new()
+    let at: u64 = 0
+    while at < bytes.len {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if end == start { continue }
+        let line = diff[start..end]
+        match bytes[start] {
+            '-' | '+' => {
+                if line.starts_with("--- a/") || line.starts_with("+++ b/") {
+                    file = without_trailing_tabs(line[6..line.len()]).to_owned()
+                    file_deleted = false
+                } else if line == "+++ /dev/null" {
+                    file_deleted = true
+                }
+            },
+            '@' => if line.starts_with("@@") { hunk.clear() },
+            '<' => {
+                let old = line[1..line.len()]
+                if suppression(file, old) is .Some(directive) {
+                    if file_deleted { add_one(mut search.removed, std.text.trim_view(old)) } else { add_one(mut hunk, directive) }
+                }
+            },
+            '>' => {
+                let new = line[1..line.len()]
+                if suppression(file, new) is .Some(directive) {
+                    if !take_one(mut hunk, directive) { search.fresh.push("$file: $new") }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn read_new_file(mut search: SuppressionSearch, file: str, source: str) {
+    let bytes: [u8] = source
+    let at: u64 = 0
+    while at < bytes.len {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line = source[start..end]
+        if suppression(file, line) is .None { continue }
+        if !take_one(mut search.removed, std.text.trim_view(line)) { search.fresh.push("$file: $line") }
+    }
+}
+
+priv fn add_one(mut counts: Map<str, u64>, key: view str) {
+    let seen = counts.get_cloned(key) ?? 0
+    counts.insert(key.to_owned(), seen + 1)
+}
+
+priv fn take_one(mut counts: Map<str, u64>, key: view str) -> bool {
+    let left = counts.get_cloned(key) ?? 0
+    if left == 0 { return false }
+    counts.insert(key.to_owned(), left - 1)
+    true
+}
+
+priv fn without_trailing_tabs(name: view str) -> view str {
+    let bytes: [u8] = name
+    let end = bytes.len
+    while end > 0 && bytes[end - 1] == '\t' { end -= 1 }
+    name[0..end]
+}
+
+/// The comment that silences a checker on this line, or the whole line when an attribute does.
+priv fn suppression(file: view str, line: view str) -> Option<view str> {
+    let extension = std.path.extension_view(file) ?? ""
+    let language = language_of_extension(extension)
+    if language is .None { return .None }
+    let python = language is .Some(.Python)
+    if language is .Some(.Rust) {
+        let code = std.text.trim_start_view(line)
+        if code.starts_with("#[allow(") || code.starts_with("#![allow(") {
+            let shown = comment_start(line, python) ?? 0
+            return .Some(std.text.trim_view(line[shown..line.len()]))
+        }
+    }
+    let start = comment_start(line, python)?
+    if silences_checker(line[start..line.len()]) { .Some(std.text.trim_view(line[start..line.len()])) } else { .None }
+}
+
+/// Where the text of the line's comment starts, skipping comment signs inside strings.
+priv fn comment_start(line: view str, python: bool) -> Option<u64> {
+    let bytes: [u8] = line
+    let quote: Option<u8> = .None
+    let at: u64 = 0
+    while at < bytes.len {
+        let byte = bytes[at]
+        at += 1
+        if quote is .Some(open) {
+            if byte == '\\' { at += 1 } else if byte == open { quote = .None }
+        } else if byte == '\'' || byte == '"' || (!python && byte == '`') {
+            quote = .Some(byte)
+        } else if python && byte == '#' {
+            return .Some(at)
+        } else if !python && byte == '/' && at < bytes.len && (bytes[at] == '/' || bytes[at] == '*') {
+            return .Some(at + 1)
+        }
+    }
+    .None
+}
+
+priv fn silences_checker(comment: view str) -> bool {
+    let words: [str; 8] = ["noqa", "eslint-disable", "@ts-ignore", "@ts-nocheck", "@ts-expect-error", "biome-ignore", "nolint", "nosec"]
+    for word in words {
+        if contains_word(comment, word) { return true }
+    }
+    let checkers: [str; 3] = ["type:", "ty:", "pyright:"]
+    for checker in checkers {
+        if ignores_checker(comment, checker) { return true }
+    }
+    false
+}
+
+priv fn ignores_checker(comment: view str, checker: str) -> bool {
+    let bytes: [u8] = comment
+    let from: u64 = 0
+    while next_match(bytes, from, checker) is .Some(at) {
+        let after = at + checker.len()
+        if at == 0 || !is_word_byte(bytes[at - 1]) {
+            let rest = after
+            while rest < bytes.len && bytes[rest] == ' ' { rest += 1 }
+            if std.bytes.starts_with(bytes[rest..bytes.len], "ignore") { return true }
+        }
+        from = after
+    }
+    false
+}
+
+priv fn contains_word(text: view str, word: str) -> bool {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while next_match(bytes, from, word) is .Some(at) {
+        let after = at + word.len()
+        if (at == 0 || !is_word_byte(bytes[at - 1])) && (after == bytes.len || !is_word_byte(bytes[after])) { return true }
+        from = after
+    }
+    false
+}
+
+priv fn next_match(bytes: [u8], from: u64, needle: str) -> Option<u64> {
+    let at = std.bytes.find(bytes, from, bytes.len, needle)
+    if at + needle.len() > bytes.len { .None } else { .Some(at) }
+}
+
+priv fn is_word_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' }

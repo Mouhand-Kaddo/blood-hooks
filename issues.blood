@@ -1,3 +1,272 @@
 namespace blood_hooks.issues
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } { 0 }
+priv const USAGE: str = """
+USAGE:
+  blood-hooks issue add <<'EOF'      file an issue about the current repo
+  title: one line naming the problem
+  happened: what went wrong
+  reproduce: commands or steps that show it again
+  cost: time, retries or rework it caused
+  EOF
+  blood-hooks issue list [--all]     open issues from every repo (--all adds closed ones)
+  blood-hooks issue show ID          one issue in full
+  blood-hooks issue close ID [NOTE]  mark an issue fixed or dismissed
+"""
+
+priv const FIELDS: [str; 4] = ["title", "happened", "reproduce", "cost"]
+priv const LAST_ID: u64 = 4_294_967_295
+
+@derive(std.Json)
+priv struct Issue {
+    id: u32,
+    title: str,
+    happened: str,
+    reproduce: str,
+    cost: str,
+    repo: str,
+    commit: Option<str> = .None,
+    created_at: u64,
+    closed_at: Option<u64> = .None,
+    close_note: Option<str> = .None,
+}
+
+priv struct Problem { message: str }
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } {
+    let answer = try { perform(args)? } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("blood-hooks issue: $message")
+            return 2
+        },
+    }
+    try { std.sys.Stdio.write_out("$answer\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn perform(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+    let count = args.len()
+    if count == 0 { return USAGE.clone() }
+    match args[0] {
+        "add" if count == 1 => file_issue()?,
+        "list" if count == 1 => list(false)?,
+        "list" if count == 2 && args[1] == "--all" => list(true)?,
+        "show" if count == 2 => show(args[1])?,
+        "close" if count >= 2 => close(args[1], std.text.join(args[2..count].to_vec(), " "))?,
+        "-h" | "--help" | "help" if count == 1 => USAGE.clone(),
+        _ => fail Problem { message: USAGE.clone() },
+    }
+}
+
+priv fn file_issue() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+    let text = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot read the report: $kind" },
+        std.Malformed { .. } => fail Problem { message: "cannot read the report: stream did not contain valid UTF-8" },
+    }
+    let issue = try { parse_report(text)? } catch { Problem { message } => fail Problem { message: "$message\n$USAGE" } }
+    if blood_hooks.safety.secret_reason(text) is .Some(reason) {
+        fail Problem { message: "not filed, remove the secret first: $reason" }
+    }
+    issue.repo = current_repo()
+    issue.commit = git_output(["rev-parse", "--short", "HEAD"])
+    issue.created_at = now()
+    let id = create(store_dir()?, mut issue)?
+    "Filed #$id: ${issue.title}"
+}
+
+/// Reads the four fields of a report. The caller fills in where and when it was filed.
+priv fn parse_report(text: str) -> Issue fails { Problem } {
+    let values: [str; 4] = ["", "", "", ""]
+    let given: [bool; 4] = [false, false, false, false]
+    let current: Option<u64> = .None
+    for line in text.lines() {
+        if field_started(line) is .Some(field) {
+            let name = FIELDS[field]
+            if given[field] { fail Problem { message: "`$name:` appears twice" } }
+            given[field] = true
+            values[field] = line[name.len() + 1..line.len()].clone()
+            current = .Some(field)
+        } else if current is .Some(field) {
+            values[field].push("\n")
+            values[field].push(line)
+        } else if !std.text.trim_view(line).is_empty() {
+            fail Problem { message: "the report must start with a field such as `title:`" }
+        }
+    }
+    let missing: Vec<str> = []
+    for field in 0..4 {
+        if std.text.trim_view(values[field]).is_empty() { missing.push(FIELDS[field].clone()) }
+    }
+    if !missing.is_empty() { fail Problem { message: "missing or empty: ${std.text.join(missing, ", ")}" } }
+    let title = std.text.trim(values[0])
+    if title.contains("\n") { fail Problem { message: "`title:` must be one line" } }
+    Issue {
+        id: 0,
+        title,
+        happened: std.text.trim(values[1]),
+        reproduce: std.text.trim(values[2]),
+        cost: std.text.trim(values[3]),
+        repo: "",
+        created_at: 0,
+    }
+}
+
+priv fn field_started(line: str) -> Option<u64> {
+    for field in 0..4 {
+        let name = FIELDS[field]
+        let bytes: [u8] = line
+        if line.starts_with(name) && bytes.len > name.len() && bytes[name.len()] == ':' { return .Some(field) }
+    }
+    .None
+}
+
+priv fn list(include_closed: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, blood_hooks.host.Owner } fails { Problem } {
+    let dir = store_dir()?
+    let now = now()
+    let rows: Vec<str> = []
+    for id in filed_ids(dir)? {
+        try {
+            let issue = load(dir, id)?
+            if include_closed || issue.closed_at.is_none() { rows.push(summary(issue, now)) }
+        } catch { Problem { message } => std.sys.Stdio.eprintln("blood-hooks issue: skipped #$id: $message") }
+    }
+    if rows.is_empty() { "No issues." } else { std.text.join(rows, "\n") }
+}
+
+priv fn summary(issue: Issue, now: u64) -> str {
+    let repo = std.path.file_name_view(issue.repo) ?? issue.repo
+    let state = if issue.closed_at.is_some() { " [closed]" } else { "" }
+    "#${issue.id}  ${age(issue.created_at, now)}  $repo  ${issue.title}$state"
+}
+
+priv fn show(id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, blood_hooks.host.Owner } fails { Problem } {
+    let issue = load(store_dir()?, parse_id(id)?)?
+    let now = now()
+    let shown = "#${issue.id} ${issue.title}\n${issue.repo}"
+    if issue.commit is .Some(commit) { shown.push(" at $commit") }
+    shown.push(", filed ${age(issue.created_at, now)} ago")
+    shown.push("\n\nWhat happened\n${issue.happened}\n\nReproduce\n${issue.reproduce}\n\nCost\n${issue.cost}")
+    if issue.closed_at is .Some(closed_at) {
+        shown.push("\n\nClosed ${age(closed_at, now)} ago")
+        if issue.close_note is .Some(note) { shown.push(": $note") }
+    }
+    shown
+}
+
+priv fn close(id: str, note: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+    let dir = store_dir()?
+    let issue = load(dir, parse_id(id)?)?
+    if issue.closed_at.is_some() { fail Problem { message: "#${issue.id} is already closed" } }
+    issue.closed_at = .Some(now())
+    let reason = std.text.trim(note)
+    if !reason.is_empty() { issue.close_note = .Some(reason) }
+    save(dir, issue_path(dir, issue.id.to_u64()), issue)?
+    "Closed #${issue.id}: ${issue.title}"
+}
+
+priv fn parse_id(id: str) -> u64 fails { Problem } {
+    let digits = id.clone()
+    while digits.starts_with("#") { digits = digits[1..digits.len()].clone() }
+    let .Some(number) = issue_number(digits) else { fail Problem { message: "'$id' is not an issue number" } }
+    number
+}
+
+priv fn issue_number(digits: str) -> Option<u64> {
+    let bytes: [u8] = digits
+    for byte in bytes {
+        if byte < '0' || byte > '9' { return .None }
+    }
+    let number = std.num.parse_u64(digits) ?? std.u64.MAX
+    if number > LAST_ID { .None } else { .Some(number) }
+}
+
+priv fn store_dir() -> str needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(data) {
+        if data.starts_with("/") { return std.path.join(data, "blood-hooks/issues") }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Problem { message: "neither XDG_DATA_HOME nor HOME is set" } }
+    std.path.join(home, ".local/share/blood-hooks/issues")
+}
+
+priv fn issue_path(dir: str, id: u64) -> str { std.path.join(dir, "$id.json") }
+
+priv fn filed_ids(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { Problem } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return [] }
+            fail Problem { message: "cannot read $dir: $kind" }
+        },
+    }
+    let ids: Vec<u64> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        if issue_number(entry.name[0..entry.name.len() - 5]) is .Some(id) { ids.push(id) }
+    }
+    ids.sort()
+    ids
+}
+
+priv fn load(dir: str, id: u64) -> Issue needs { std.sys.Fs, blood_hooks.host.Owner } fails { Problem } {
+    let path = issue_path(dir, id)
+    if !(std.sys.Fs.exists(path) ?? false) { fail Problem { message: "no issue #$id" } }
+    if !blood_hooks.host.is_private_file(path) { fail Problem { message: "$path is not a private file" } }
+    try { std.json.decode<Issue>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$path: $kind" },
+        std.Malformed { .. } => fail Problem { message: "$path: stream did not contain valid UTF-8" },
+        std.json.Bad { .. } => fail Problem { message: "$path: not an issue file" },
+    }
+}
+
+/// Files `issue` under the next free number. Linking fails when another process took that number
+/// first, so two agents never share one.
+priv fn create(dir: str, mut issue: Issue) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+    if !blood_hooks.host.ensure_private_dir(dir) { fail Problem { message: "cannot write to $dir" } }
+    let staged = std.path.join(dir, ".new-${std.sys.Process.pid()}")
+    let ids = filed_ids(dir)?
+    let id = if ids.is_empty() { 1 } else { ids[ids.len() - 1] + 1 }
+    while id <= LAST_ID {
+        issue.id = id.to_u32()
+        save(dir, staged, issue)?
+        let claimed = try { std.sys.Fs.link_os(std.path.OsPath.from_str(staged), std.path.OsPath.from_str(issue_path(dir, id)))? }
+        let _ = try { std.sys.Fs.remove(staged)? }
+        match claimed {
+            .Ok(_) => return id,
+            .Err(problem) => if !(problem.kind is .Exists) { fail Problem { message: "cannot write to $dir: ${problem.kind}" } },
+        }
+        id += 1
+    }
+    fail Problem { message: "cannot write to $dir: every issue number is taken" }
+}
+
+priv fn save(dir: str, target: str, issue: Issue) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+    let compact = std.json.encode(issue)
+    let text = std.json.format_pretty(compact) ?? compact
+    if !blood_hooks.host.write_private_file(dir, target, text) { fail Problem { message: "cannot write to $dir" } }
+}
+
+priv fn current_repo() -> str needs { std.sys.Fs, std.sys.Process } { main_checkout() ?? std.sys.Fs.resolve(".") ?? "" }
+
+/// The checkout a worktree belongs to, so its issues carry the project's name.
+priv fn main_checkout() -> Option<str> needs { std.sys.Process } {
+    let shared = git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    if std.path.file_name_view(shared)? != ".git" { return .Some(shared) }
+    .Some(std.path.parent_view(shared)?.to_owned())
+}
+
+priv fn git_output(move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    command.args = args
+    let output = try { std.sys.run_bytes(command, 0)? } catch { std.sys.IoError { .. } => return .None }
+    if output.status != .Code(0) { return .None }
+    let text = try { std.text.from_utf8_slice(output.stdout)? } catch { std.Malformed { .. } => return .None }
+    let answer = std.text.trim(text)
+    if answer.is_empty() { .None } else { .Some(answer) }
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64() }
+
+priv fn age(since: u64, now: u64) -> str {
+    let seconds = now.saturating_sub(since)
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86400 { return "${seconds / 3600}h" }
+    "${seconds / 86400}d"
+}

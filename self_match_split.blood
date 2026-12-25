@@ -1,0 +1,261 @@
+namespace blood_hooks.self_match
+
+/// Where a word sits in the whole command, and its inside when it is one quoted string.
+@derive(Copy)
+priv struct Place { priv start: u64, priv end: u64, priv quoted: Option<Range> }
+
+/// One simple command: its words with quoting removed, and the place of each.
+priv struct SimpleCommand { priv words: Vec<str>, priv places: Vec<Place> }
+
+priv struct Split {
+    priv commands: Vec<SimpleCommand>,
+    priv substitutions: Vec<Range>,
+    priv depth_exceeded: bool,
+}
+
+@derive(Copy)
+priv enum Substitution { Absent, Past { next: u64 }, TooDeep }
+
+priv fn SimpleCommand.new() -> SimpleCommand {
+    SimpleCommand { words: [], places: [] }
+}
+
+/// The byte at `at`, or zero past the end.
+priv fn peek(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+priv fn is_word_end(byte: u8) -> bool {
+    byte is ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | '(' | ')'
+}
+
+priv fn is_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+/// Splits `text` into simple commands, reporting places shifted by `base`.
+priv fn split_commands(text: str, base: u64) -> Split {
+    let bytes: [u8] = text
+    let split = Split { commands: [], substitutions: [], depth_exceeded: false }
+    let current = SimpleCommand.new()
+    let i: u64 = 0
+    while i < bytes.len() && !split.depth_exceeded {
+        let byte = bytes[i]
+        let following = peek(bytes, i + 1)
+        if byte == '\\' && following == '\n' {
+            i += 2
+        } else if byte is ' ' | '\t' | '\r' {
+            i += 1
+        } else if byte == '#' {
+            while i < bytes.len() && bytes[i] != '\n' {
+                i += 1
+            }
+        } else if byte == '&' && following == '>' {
+            let end = if peek(bytes, i + 2) == '>' { i + 3 } else { i + 2 }
+            current.words.push(text[i..end].clone())
+            current.places.push(Place { start: base + i, end: base + end, quoted: .None })
+            i = end
+        } else if is_word_end(byte) {
+            if !current.words.is_empty() {
+                split.commands.push(std.mem.replace(mut current, SimpleCommand.new()))
+            }
+            let is_pair = (byte is '|' | '&') && following == byte || byte == '|' && following == '&'
+            i += if is_pair { 2 } else { 1 }
+        } else if (byte is '<' | '>') && following != '(' {
+            let end = redirect_end(bytes, i)
+            current.words.push(text[i..end].clone())
+            current.places.push(Place { start: base + i, end: base + end, quoted: .None })
+            i = end
+        } else {
+            i = push_word(text, i, base, mut current, mut split)
+        }
+    }
+    if !current.words.is_empty() {
+        split.commands.push(move current)
+    }
+    split
+}
+
+/// Where the redirect operator starting at `at` ends, with the descriptor in `>&2` or `<&-`.
+priv fn redirect_end(bytes: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let following = peek(bytes, i)
+    if following == '&' {
+        i += 1
+        let descriptor = i
+        while is_digit(peek(bytes, i)) || peek(bytes, i) == '-' {
+            i += 1
+        }
+        let is_descriptor = bytes[at] == '<' || i == bytes.len() || is_word_end(bytes[i]) && bytes[i] != '('
+        return if is_descriptor { i } else { descriptor }
+    }
+    if bytes[at] == '>' {
+        return if following is '>' | '|' { i + 1 } else { i }
+    }
+    if following == '<' {
+        return if peek(bytes, i + 1) is '<' | '-' { i + 2 } else { i + 1 }
+    }
+    if following == '>' { i + 1 } else { i }
+}
+
+priv fn push_word(text: str, start: u64, base: u64, mut command: SimpleCommand, mut split: Split) -> u64 {
+    let bytes: [u8] = text
+    let word = ""
+    let quoted: Option<Range> = .None
+    let quoted_end: u64 = 0
+    let only_digits = true
+    let i = start
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if is_word_end(byte) {
+            break
+        }
+        if (byte is '<' | '>') && peek(bytes, i + 1) != '(' {
+            if only_digits && i > start {
+                i = redirect_end(bytes, i)
+                word = text[start..i].clone()
+            }
+            break
+        }
+        only_digits = only_digits && is_digit(byte)
+        if byte == '\'' || byte == '"' {
+            let inside = i + 1
+            let end = if byte == '"' {
+                push_double_quoted(text, inside, base, mut word, mut split)
+            } else {
+                push_single_quoted(text, inside, mut word)
+            }
+            quoted = if i == start { .Some(Range { start: base + inside, end: base + end }) } else { .None }
+            i = if end < bytes.len() { end + 1 } else { end }
+            quoted_end = i
+        } else if byte == '$' && peek(bytes, i + 1) == '\'' {
+            let decoded = blood_hooks.shell.decode_ansi_c(text, i + 2)
+            word.push(decoded.text)
+            i = decoded.next
+        } else if byte == '\\' && i + 1 < bytes.len() {
+            let end = character_end(bytes, i + 1)
+            word.push(text[i + 1..end])
+            i = end
+        } else {
+            match push_substitution(text, i, base, mut word, mut split.substitutions) {
+                .Past(next) => { i = next }
+                .TooDeep => { split.depth_exceeded = true }
+                .Absent => {
+                    let end = plain_end(bytes, i)
+                    word.push(text[i..end])
+                    only_digits = only_digits && all_digits(bytes[i..end])
+                    i = end
+                }
+            }
+        }
+        if split.depth_exceeded {
+            break
+        }
+    }
+    command.words.push(move word)
+    command.places.push(Place {
+        start: base + start,
+        end: base + i,
+        quoted: if quoted_end == i { quoted } else { .None },
+    })
+    i
+}
+
+priv fn push_single_quoted(text: str, start: u64, mut word: str) -> u64 {
+    let bytes: [u8] = text
+    let i = start
+    while i < bytes.len() && bytes[i] != '\'' {
+        i += 1
+    }
+    word.push(text[start..i])
+    i
+}
+
+priv fn push_double_quoted(text: str, start: u64, base: u64, mut word: str, mut split: Split) -> u64 {
+    let bytes: [u8] = text
+    let i = start
+    let copied = start
+    while i < bytes.len() && bytes[i] != '"' {
+        let byte = bytes[i]
+        if byte == '\\' && (peek(bytes, i + 1) is '"' | '\\' | '$' | '`' | '\n') {
+            word.push(text[copied..i])
+            copied = i + 1
+            i += 2
+        } else if byte is '$' | '`' {
+            word.push(text[copied..i])
+            copied = i
+            match push_substitution(text, i, base, mut word, mut split.substitutions) {
+                .Past(next) => {
+                    i = next
+                    copied = next
+                }
+                .TooDeep => {
+                    split.depth_exceeded = true
+                    return i
+                }
+                .Absent => { i += 1 }
+            }
+        } else {
+            i += 1
+        }
+    }
+    word.push(text[copied..i])
+    i
+}
+
+/// Appends the substitution starting at `at`, if there is one, and records where its script is.
+priv fn push_substitution(text: str, at: u64, base: u64, mut word: str, mut found: Vec<Range>) -> Substitution {
+    let bytes: [u8] = text
+    let first = bytes[at]
+    let is_parenthesis = peek(bytes, at + 1) == '('
+    if first == '$' && is_parenthesis && peek(bytes, at + 2) == '(' {
+        return push_span(text, blood_hooks.shell.scan_arith_subst(text, at + 3), "$$((", "))", base, mut word, mut found)
+    }
+    if (first is '$' | '<' | '>') && is_parenthesis {
+        word.push(text[at..at + 1])
+        return push_span(text, blood_hooks.shell.scan_cmd_subst(text, at + 2), "(", ")", base, mut word, mut found)
+    }
+    if first == '`' {
+        return push_span(text, blood_hooks.shell.scan_backtick_subst(text, at + 1), "`", "`", base, mut word, mut found)
+    }
+    .Absent
+}
+
+priv fn push_span(text: str, scanned: Option<blood_hooks.shell.Span>, opening: str, closing: str, base: u64, mut word: str, mut found: Vec<Range>) -> Substitution {
+    let .Some(span) = scanned else { return .TooDeep }
+    found.push(Range { start: base + span.start, end: base + span.end })
+    word.push(opening)
+    word.push(text[span.start..span.end])
+    word.push(closing)
+    .Past(span.next)
+}
+
+/// Where the run of ordinary characters starting at `start` ends; it always holds at least one.
+priv fn plain_end(bytes: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < bytes.len() && !is_word_end(bytes[i]) && !(bytes[i] is '<' | '>' | '$' | '`' | '\'' | '"' | '\\') {
+        i += 1
+    }
+    i
+}
+
+priv fn all_digits(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if !is_digit(byte) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+priv fn character_end(bytes: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < bytes.len() && is_continuation(bytes[i]) {
+        i += 1
+    }
+    i
+}

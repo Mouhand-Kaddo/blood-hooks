@@ -1,0 +1,23 @@
+{
+  "blood-hooks-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|read_file|view_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "blood-hooks --agent agy pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "blood-hooks --agent agy stop-check",
+        "timeout": 60
+      }
+    ]
+  }
+}

@@ -1,7 +1,88 @@
 namespace blood_hooks.safety
 
-pub fn is_download(program: str) -> bool { false }
+pub fn is_download(program: str) -> bool { program == "curl" || program == "wget" }
 
-pub fn executes_stdin(program: str, args: [str]) -> bool { false }
+priv fn is_shell(program: str) -> bool {
+    match program {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => true,
+        _ => false,
+    }
+}
 
-pub fn executes_download(program: str, args: [str]) -> bool { false }
+priv fn is_script_language(program: str) -> bool {
+    match program {
+        "python" | "python3" | "perl" | "ruby" | "node" | "php" => true,
+        _ => false,
+    }
+}
+
+priv fn runs_command_text(args: [str]) -> bool {
+    for arg in args {
+        if blood_hooks.shell.shell_flag(arg).runs_command { return true }
+    }
+    false
+}
+
+/// The index of the first argument that is not an option.
+priv fn operand_index(args: [str]) -> Option<u64> {
+    for at in 0..args.len() {
+        if !args[at].starts_with("-") && !args[at].starts_with("+") { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether the command takes its program from standard input.
+pub fn executes_stdin(program: str, args: [str]) -> bool {
+    if is_shell(program) {
+        if runs_command_text(args) { return false }
+        return contains_word(args, "-s") || contains_word(args, "-") || operand_index(args) is .None
+    }
+    is_script_language(program) && operand_index(args) is .None && !has_inline_program(args)
+}
+
+priv fn has_inline_program(args: [str]) -> bool {
+    for arg in args {
+        match arg {
+            "-c" | "-m" | "-e" | "-E" | "-p" | "-r" | "--eval" | "--print" => { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `bash <(curl ..)`, `source <(curl ..)`, `bash -c "$(curl ..)"` and `eval "$(curl ..)"`.
+pub fn executes_download(program: str, args: [str]) -> bool {
+    let runs_shell = is_shell(program)
+    let runs_file = runs_shell || is_script_language(program) || program == "source" || program == "."
+    if !runs_file && program != "eval" { return false }
+    let .Some(at) = operand_index(args) else { return false }
+    let script = args[at]
+    if runs_file && script.starts_with("<(") && downloads(without_closing_parens(script[2..script.len()])) { return true }
+    let runs_text = program == "eval" || (runs_shell && runs_command_text(args))
+    runs_text && blood_hooks.shell.is_cmd_subst_token(script) && downloads(without_opening(script))
+}
+
+priv fn without_closing_parens(text: str) -> view str {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == ')' { end -= 1 }
+    text[0..end]
+}
+
+/// `text` without the `$(` or backquotes that open its substitutions.
+priv fn without_opening(text: str) -> view str {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    while start < bytes.len() && (bytes[start] == '$' || bytes[start] == '(' || bytes[start] == '`') { start += 1 }
+    text[start..bytes.len()]
+}
+
+priv fn downloads(command: str) -> bool {
+    for pipeline in blood_hooks.shell.parse(command) {
+        for simple in pipeline.commands {
+            let .Some(at) = blood_hooks.shell.program_index(simple.tokens) else { continue }
+            if simple.tokens.get_view(at) is .Some(program) && is_download(blood_hooks.shell.basename(program)) { return true }
+        }
+    }
+    false
+}

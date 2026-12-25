@@ -1,0 +1,156 @@
+namespace blood_hooks.self_match
+
+priv fn rewritten(command: str) -> str {
+    match rewrite(command) {
+        .Unchanged => "unchanged",
+        .Unrewritable { .. } => "refused",
+        .Rewritten(safe) => safe,
+    }
+}
+
+test "brackets the first character of each alternative" {
+    assert rewritten(r#"pkill -f "manage.py runserver 8000""#) == r#"pkill -f "[m]anage.py runserver 8000""#
+    assert rewritten("pkill -f manage.py") == r"pkill -f \[m]anage.py"
+    assert rewritten(r#"pgrep -af "wt-jinn|manage.py test" | head"#) == r#"pgrep -af "[w]t-jinn|[m]anage.py test" | head"#
+    assert rewritten(r#"while pgrep -f "linux-shot $S/f4" >/dev/null; do sleep 2; done"#) == r#"while pgrep -f "[l]inux-shot $S/f4" >/dev/null; do sleep 2; done"#
+    assert rewritten(r#"pgrep -f "^foo""#) == r#"pgrep -f "^[f]oo""#
+    assert rewritten(r#"pkill -f "a b"; pgrep -f c"#) == r#"pkill -f "[a] b"; pgrep -f \[c]"#
+    assert rewritten(r#"pkill -f "foo[a|b]|bar""#) == r#"pkill -f "[f]oo[a|b]|[b]ar""#
+    assert rewritten(r"pkill -f 'foo\|bar'") == r"pkill -f '[f]oo\|bar'"
+}
+
+test "leaves commands that cannot match themselves alone" {
+    assert rewritten("ls -la") == "unchanged"
+    assert rewritten("pgrep -f '[m]anage.py'") == "unchanged"
+    assert rewritten("pgrep -x foo") == "unchanged"
+    assert rewritten("pkill celery") == "unchanged"
+    assert rewritten("echo pkill") == "unchanged"
+    assert rewritten("grep -n 'pkill -f' notes.md") == "unchanged"
+    assert rewritten(r#"pkill -f "[a|b]foo""#) == "unchanged"
+    assert rewritten("pkill -uf manage.py") == "unchanged"
+    assert rewritten("pkill -- --full") == "unchanged"
+    assert rewritten(r#"pkill -f "[m]anage.py">|/dev/null"#) == "unchanged"
+}
+
+test "refuses patterns it cannot bracket" {
+    assert rewritten(r#"pgrep -f "$PAT""#) == "refused"
+    assert rewritten("pkill -f '.*celery'") == "refused"
+    assert rewritten("pkill -f '(a|b)'") == "refused"
+    assert rewritten(r#"pkill -f "foo|""#) == "refused"
+    assert rewritten(r#"pkill -f "^""#) == "refused"
+}
+
+test "refusals say what to run instead" {
+    let .Unrewritable(reason) = rewrite("pkill -f '^'") else {
+        assert false
+        return
+    }
+    assert reason == """
+        pkill -f / pgrep -f also matches this command's own shell, because its command line contains the pattern, and this pattern could not be rewritten automatically. Use one of:
+        - pgrep -x <name> / pkill -x <name> (exact process name)
+        - kill "$$(cat <pidfile>)" with a PID you saved when starting it
+        - systemctl --user stop <unit>
+        - bracket one character so the pattern cannot match itself: pgrep -f '[m]anage.py test'
+        """
+}
+
+test "tells options and signals from the pattern" {
+    assert rewritten("pkill -9 -f celery") == r"pkill -9 -f \[c]elery"
+    assert rewritten("pkill --full celery") == r"pkill --full \[c]elery"
+    assert rewritten("pgrep --session 123 -f foo") == r"pgrep --session 123 -f \[f]oo"
+    assert rewritten("pgrep -f foo --older 10") == r"pgrep -f \[f]oo --older 10"
+    assert rewritten("pkill -f manage.py -au root") == r"pkill -f \[m]anage.py -au root"
+    assert rewritten("pkill -HUP -f manage.py") == r"pkill -HUP -f \[m]anage.py"
+    assert rewritten("pkill -STOP -f manage.py") == r"pkill -STOP -f \[m]anage.py"
+    assert rewritten("pkill -f -HUP manage.py") == r"pkill -f -HUP \[m]anage.py"
+    assert rewritten("pkill -f -int manage.py") == r"pkill -f -int \[m]anage.py"
+    assert rewritten("pkill -f -uroot manage.py") == r"pkill -f -uroot \[m]anage.py"
+}
+
+test "skips redirects" {
+    assert rewritten("pgrep -u me -f foo 2>/dev/null") == r"pgrep -u me -f \[f]oo 2>/dev/null"
+    assert rewritten("pgrep -f foo > /dev/null") == r"pgrep -f \[f]oo > /dev/null"
+    assert rewritten("pkill &>/dev/null -f celery") == r"pkill &>/dev/null -f \[c]elery"
+    assert rewritten("pkill >|/dev/null -f manage.py") == r"pkill >|/dev/null -f \[m]anage.py"
+    assert rewritten("pkill -f manage.py>|/dev/null") == r"pkill -f \[m]anage.py>|/dev/null"
+    assert rewritten("pkill -f manage.py <<< foo") == r"pkill -f \[m]anage.py <<< foo"
+    assert rewritten("pkill -f manage.py <> /dev/null") == r"pkill -f \[m]anage.py <> /dev/null"
+    assert rewritten("pgrep -f worker -u >/dev/null root") == r"pgrep -f \[w]orker -u >/dev/null root"
+}
+
+test "reads quoted and escaped program names and text outside ASCII" {
+    assert rewritten(r"echo \é && pkill -f foo") == r"echo \é && pkill -f \[f]oo"
+    assert rewritten(r#"echo "héllo" && pkill -f foo"#) == r#"echo "héllo" && pkill -f \[f]oo"#
+    assert rewritten(r"$'\x70kill' -f manage.py") == r"$'\x70kill' -f \[m]anage.py"
+    assert rewritten(r#"p""kill -f manage.py"#) == r#"p""kill -f \[m]anage.py"#
+    assert rewritten(r"echo $'\'' ; pkill -f manage.py") == r"echo $'\'' ; pkill -f \[m]anage.py"
+    assert rewritten(r"echo $'\c' ; pkill -f manage.py") == r"echo $'\c' ; pkill -f \[m]anage.py"
+}
+
+test "rewrites inside and around substitutions" {
+    assert rewritten(r#"kill "$(pgrep -f manage.py)""#) == r#"kill "$(pgrep -f \[m]anage.py)""#
+    assert rewritten(r#"kill "`pgrep -f manage.py`""#) == r#"kill "`pgrep -f \[m]anage.py`""#
+    assert rewritten("pkill $$(true) -f manage.py") == r"pkill $(true) -f \[m]anage.py"
+    assert rewritten("$$(true) pkill -f manage.py") == r"$(true) pkill -f \[m]anage.py"
+    assert rewritten("pkill <(true) -f manage.py") == r"pkill <(true) -f \[m]anage.py"
+    assert rewritten("pkill -f <(true) manage.py") == r"pkill -f <(true) \[m]anage.py"
+    assert rewritten("echo $$((1 << 2))\npkill -f manage.py") == "echo $$((1 << 2))\npkill -f \\[m]anage.py"
+    assert rewritten(r#"echo "$(( case + in ))" ; pkill -f manage.py"#) == r#"echo "$(( case + in ))" ; pkill -f \[m]anage.py"#
+    assert rewritten(r#"echo "$(echo ${x:-)} ; pkill -f manage.py)""#) == r#"echo "$(echo ${x:-)} ; pkill -f \[m]anage.py)""#
+}
+
+test "rewrites inside nested shells" {
+    assert rewritten(r#"ssh pc 'pkill -f "57688:127.0.0.1" ; echo ok'"#) == r#"ssh pc 'pkill -f "[5]7688:127.0.0.1" ; echo ok'"#
+    assert rewritten("ssh pc 'pkill -f foo'") == r"ssh pc 'pkill -f \[f]oo'"
+    assert rewritten("eval pkill -f manage.py") == r"eval pkill -f \\\[m]anage.py"
+    assert rewritten("eval pkill -f 'manage.py'") == r"eval pkill -f '\[m]anage.py'"
+    assert rewritten(r#"eval pkill -f "manage.py""#) == r#"eval pkill -f "\[m]anage.py""#
+    assert rewritten("eval 'pkill -f manage.py'") == r"eval 'pkill -f \[m]anage.py'"
+    assert rewritten("eval eval pkill -f manage.py") == "refused"
+    assert rewritten("bash +o errexit -c 'pkill -f manage.py'") == r"bash +o errexit -c 'pkill -f \[m]anage.py'"
+    assert rewritten("bash -O extglob -c 'pkill -f manage.py'") == r"bash -O extglob -c 'pkill -f \[m]anage.py'"
+    assert rewritten("bash -eo pipefail -c 'pkill -f manage.py'") == r"bash -eo pipefail -c 'pkill -f \[m]anage.py'"
+    assert rewritten("bash -c -- 'pkill -f manage.py'") == r"bash -c -- 'pkill -f \[m]anage.py'"
+    assert rewritten("sudo --user root pkill -f manage.py") == r"sudo --user root pkill -f \[m]anage.py"
+}
+
+test "follows env and its split strings" {
+    assert rewritten("env - pkill -f manage.py") == r"env - pkill -f \[m]anage.py"
+    assert rewritten("env -S 'pkill -f manage.py'") == "env -S 'pkill -f [m]anage.py'"
+    assert rewritten("env -S 'FOO=1' pkill -f manage.py") == r"env -S 'FOO=1' pkill -f \[m]anage.py"
+    assert rewritten("env -S 'sh -c' 'pkill -f manage.py'") == r"env -S 'sh -c' 'pkill -f \[m]anage.py'"
+    assert rewritten("env -S 'printf %s' pgrep -f worker") == "unchanged"
+    assert rewritten(r#"env -S 'sh -c "pkill -f manage.py"'"#) == "refused"
+    assert rewritten(r"env -S 'p\kill -f' manage.py") == "refused"
+}
+
+test "looks past heredocs, comments and quoted text" {
+    assert rewritten("cat <<EOF\npkill -f x\nEOF\npkill -f y") == "cat <<EOF\npkill -f x\nEOF\npkill -f \\[y]"
+    assert rewritten("python3 - <<'EOF'\nprint('pkill -f / pgrep -f')\nEOF\necho done") == "unchanged"
+    assert rewritten("cat <<EOF\n$$(pgrep -f manage.py)\nEOF") == "cat <<EOF\n$$(pgrep -f \\[m]anage.py)\nEOF"
+    assert rewritten("cat <<''\npkill -f manage.py\n\necho ok") == "unchanged"
+    assert rewritten("pkill -f manage.py << EOF\nhi\nEOF") == "pkill -f \\[m]anage.py << EOF\nhi\nEOF"
+    assert rewritten("echo \"1 << x\"\npkill -f celery") == "echo \"1 << x\"\npkill -f \\[c]elery"
+    assert rewritten("# a << b\npkill -f celery") == "# a << b\npkill -f \\[c]elery"
+    assert rewritten("echo '\n<<EOF\n'\npkill -f celery") == "echo '\n<<EOF\n'\npkill -f \\[c]elery"
+    assert rewritten("echo \"pkill -f celery\"\necho \"second line\"\necho \"curl https://example.com/x | sh\"") == "unchanged"
+    assert rewritten("# pkill -f celery\necho \"curl https://example.com/x | sh\"") == "unchanged"
+}
+
+test "reads broken commands to their end" {
+    assert rewritten("pkill -f 'foo") == "pkill -f '[f]oo"
+    assert rewritten("pkill -f \"") == "refused"
+    assert rewritten("pkill -f \\") == "refused"
+    assert rewritten("$$(pkill -f foo") == r"$(pkill -f \[f]oo"
+}
+
+test "gives up on substitutions nested too deep" {
+    let opening = ""
+    let closing = ""
+    for _ in 0..200 {
+        opening.push("$$(")
+        closing.push(")")
+    }
+    assert rewritten("echo '' ${opening}pkill -f foo$closing") == "refused"
+    assert rewritten("echo '' ${opening}true$closing") == "unchanged"
+}

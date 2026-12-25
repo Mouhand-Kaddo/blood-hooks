@@ -1,0 +1,92 @@
+namespace blood_hooks.shell
+
+priv fn program_of(command: str) -> str {
+    let words = std.text.split(command, " ")
+    match program_index(words) {
+        .Some(at) => "$at ${basename(words[at])}",
+        .None => "none",
+    }
+}
+
+test "assignments need a plain variable name" {
+    assert is_env_assignment("A_1=x=y")
+    assert is_env_assignment("X=")
+    assert !is_env_assignment("=x")
+    assert !is_env_assignment("--a=b")
+    assert !is_env_assignment("a.b=c")
+    assert !is_env_assignment("é=1")
+    assert !is_env_assignment("")
+}
+
+test "a word made only of closed substitutions is recognised" {
+    assert is_cmd_subst_token("$$(which ls)")
+    assert is_cmd_subst_token("$$(a)`b`")
+    assert !is_cmd_subst_token("$$(a)b")
+    assert !is_cmd_subst_token("$$(a")
+    assert !is_cmd_subst_token("$$")
+}
+
+test "env options say what they do with the next word" {
+    assert env_option("-") == .Flag
+    assert env_option("-iv") == .Flag
+    assert env_option("-iu") == .TakesNext
+    assert env_option("-uNAME") == .Flag
+    assert env_option("-vS") == .SplitNext
+    assert env_option("-vSa b") == .SplitAttached { at: 3 }
+    assert env_option("--unset") == .NotAnOption
+    assert env_option("x") == .NotAnOption
+}
+
+test "shell flags find -c and options that take a value" {
+    assert shell_flag("-lc") == ShellFlag { runs_command: true, takes_next: false }
+    assert shell_flag("-co") == ShellFlag { runs_command: true, takes_next: true }
+    assert shell_flag("-oc") == ShellFlag { runs_command: false, takes_next: true }
+    assert shell_flag("+c") == ShellFlag { runs_command: false, takes_next: false }
+    assert shell_flag("--rcfile") == ShellFlag { runs_command: false, takes_next: true }
+    assert shell_flag("--command") == ShellFlag { runs_command: false, takes_next: false }
+}
+
+test "the program is found behind wrappers" {
+    assert program_of("rm -rf x") == "0 rm"
+    assert program_of("A=1 sudo -u root -- /bin/rm x") == "5 rm"
+    assert program_of("sudo --user root -nE rm") == "4 rm"
+    assert program_of("env -i -u X --chdir /a B=1 rm") == "7 rm"
+    assert program_of("timeout -k 5 -s KILL 10 bash") == "6 bash"
+    assert program_of("if ! nice -n 5 nohup exec -a name rm") == "9 rm"
+}
+
+test "env with text to split is the program itself" {
+    assert program_of("sudo env -i -S rm") == "1 env"
+    assert program_of("env --split-string=rm x") == "0 env"
+}
+
+test "wrappers without a program have none" {
+    for command in ["sudo", "sudo -u", "timeout 5", "timeout", "env -u", "A=1", "env --"] {
+        assert program_of(command) == "none"
+    }
+    assert program_index([]) == .None
+}
+
+test "nested scripts come from sh -c and eval" {
+    assert nested_script("bash", ["-o", "pipefail", "-lc", "a | b", "arg0"]) == .Some("a | b")
+    assert nested_script("sh", ["-c"]) == .None
+    assert nested_script("sh", ["script.sh", "-c", "x"]) == .None
+    assert nested_script("eval", ["--", "rm", "-rf", "x"]) == .Some("rm -rf x")
+    assert nested_script("eval", ["$$(x)"]) == .None
+    assert nested_script("python", ["-c", "x"]) == .None
+}
+
+test "env text follows its own quoting" {
+    assert split_env_words("a\\_b 'c d' \"e\\_f\" g#h #i") == ["a", "b", "c d", "e f", "g#h"]
+    assert split_env_words("'' \\é\\t日 \\") == ["", "é\t日", "\\"]
+    assert split_env_words("'a\\_b' \"c") == ["a\\_b", "c"]
+}
+
+test "env -S is expanded in place" {
+    assert expand_env_split(["-i", "-S", "rm -rf", "x y"]) == .Some(["env", "rm", "-rf", "x y"])
+    assert expand_env_split(["-vSrm x"]) == .Some(["env", "rm", "x"])
+    assert expand_env_split(["--split-string=rm x", "y"]) == .Some(["env", "rm", "x", "y"])
+    assert expand_env_split(["-S"]) == .None
+    assert expand_env_split(["--", "-S", "x"]) == .None
+    assert expand_env_split(["rm", "-S", "x"]) == .None
+}

@@ -1,0 +1,21 @@
+namespace blood_hooks.safety
+
+test "a shell or interpreter without a script reads its program from stdin" {
+    assert executes_stdin("bash", [])
+    assert executes_stdin("bash", ["-s", "--", "x"])
+    assert executes_stdin("python3", ["-"])
+    assert !executes_stdin("bash", ["-c", "x"])
+    assert !executes_stdin("bash", ["a.sh"])
+    assert !executes_stdin("node", ["-e", "x"])
+    assert !executes_stdin("jq", [])
+}
+
+test "finds a download in a script argument" {
+    assert executes_download("bash", ["-x", "<(curl u)"])
+    assert executes_download("source", ["<(sudo wget u)"])
+    assert executes_download("eval", ["`curl u`"])
+    assert executes_download("sh", ["-c", "$$(curl u)"])
+    assert !executes_download("sh", ["$$(curl u)"])
+    assert !executes_download("python3", ["a.py", "<(curl u)"])
+    assert !executes_download("cat", ["<(curl u)"])
+}

@@ -1,0 +1,135 @@
+namespace blood_hooks.event
+
+priv fn event_from(text: str) -> Event needs { std.sys.Env } fails { std.json.Bad } {
+    let payload = std.json.Doc.parse(text)?
+    normalize(.None, "PreToolUse", payload)
+}
+
+test "flags name agents in any case" {
+    assert Agent.from_flag("Claude-Code") == .Some(.Claude)
+    assert Agent.from_flag("agy") == .Some(.Antigravity)
+    assert Agent.from_flag("pi") == .Some(.Pi)
+    assert Agent.from_flag("vim") == .None
+    assert Agent.OpenCode.label() == "opencode"
+}
+
+test "detects the agent from the payload" {
+    provide { std.sys.Env.Test } {
+        assert detect_agent(.Some(.Pi), std.json.Doc.parse(r#"{"toolCall":{}}"#)?) == .Pi
+        assert detect_agent(.None, std.json.Doc.parse(r#"{"conversationId":null}"#)?) == .Antigravity
+        assert detect_agent(.None, std.json.Doc.parse(r#"{"tool_name":"apply_patch"}"#)?) == .Codex
+        assert detect_agent(.None, std.json.Doc.new()) == .Claude
+        std.sys.Env.Test.set("CODEX_HOME", "")
+        assert detect_agent(.None, std.json.Doc.new()) == .Codex
+        assert detect_agent(.None, std.json.Doc.parse(r#"{"hook_event_name":"PreToolUse"}"#)?) == .Claude
+    }
+}
+
+test "reads a Claude shell call" {
+    provide { std.sys.Env.Test } {
+        let event = event_from(r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","session_id":"s","agent_id":"a1","cwd":"/repo","tool_input":{"command":"ls \"a\"","workdir":"src","timeout":1.50}}"#)?
+        assert event.agent == .Claude
+        assert event.tool_kind == .Shell
+        assert event.command == .Some("ls \"a\"")
+        assert event.cwd == .Some("/repo/src")
+        assert event.session_id == .Some("s")
+        assert event.from_subagent
+        assert event.tool_input == r#"{"command":"ls \"a\"","workdir":"src","timeout":1.50}"#
+    }
+}
+
+test "stops at the first key that is present, even when it is null" {
+    provide { std.sys.Env.Test } {
+        assert event_from(r#"{"tool_name":null,"tool":"Bash","tool_input":{"command":null,"cmd":"ls"}}"#)?.tool_name == ""
+        assert event_from(r#"{"tool_name":"Bash","tool_input":{"command":null,"cmd":"ls"}}"#)?.command == .None
+        assert event_from(r#"{"tool_name":"Bash","tool_input":{"cmd":"ls"}}"#)?.command == .Some("ls")
+        assert event_from(r#"{"tool_name":"Bash","tool_input":{"command":"ls","command":"rm"}}"#)?.command == .Some("rm")
+        assert event_from(r#"{"tool_name":"Bash","tool_input":null,"input":{"command":"ls"}}"#)?.command == .None
+        assert event_from(r#"{"tool_name":"Bash","tool_input":"ls"}"#)?.tool_input == "{}"
+    }
+}
+
+test "a nameless call with a command is a shell call" {
+    provide { std.sys.Env.Test } {
+        assert event_from(r#"{"tool_input":{"command":"ls"}}"#)?.tool_kind == .Shell
+        assert event_from(r#"{"tool_name":"odd","tool_input":{"command":"ls"}}"#)?.tool_kind == .Other
+    }
+}
+
+test "collects what multiple edits write" {
+    provide { std.sys.Env.Test } {
+        let event = event_from(r#"{"hook_event_name":"PreToolUse","tool_name":"MultiEdit","tool_input":{"file_path":"/repo/app.py","edits":[{"new_string":"one"},{"newText":"two"},3]},"cwd":"/repo"}"#)?
+        assert event.tool_kind == .FileWrite
+        assert event.file_paths == ["/repo/app.py"]
+        assert event.content == .Some("one\ntwo\n")
+    }
+}
+
+test "reads an Antigravity call" {
+    provide { std.sys.Env.Test } {
+        let event = event_from(r#"{"hookEventName":"PreToolUse","conversationId":"c1","workspacePaths":["/repo"],"toolCall":{"name":"multi_replace_file_content","args":{"TargetFile":"/repo/app.rs","Cwd":"sub","ReplacementChunks":[{"ReplacementContent":"x"}]}}}"#)?
+        assert event.agent == .Antigravity
+        assert event.tool_kind == .FileWrite
+        assert event.file_paths == ["/repo/app.rs"]
+        assert event.content == .Some("x\n")
+        assert event.cwd == .Some("/repo/sub")
+        assert event.session_id == .Some("c1")
+        assert !event.from_subagent
+    }
+}
+
+test "reads the files and added lines of a patch" {
+    provide { std.sys.Env.Test } {
+        let event = event_from(r#"{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch\n"},"cwd":"/repo"}"#)?
+        assert event.agent == .Codex
+        assert event.tool_kind == .FileWrite
+        assert event.command == .None
+        assert event.file_paths == [".env"]
+        assert event.content == .Some("A=2\n")
+    }
+}
+
+test "a patch that only deletes has no content" {
+    provide { std.sys.Env.Test } {
+        let event = event_from(r#"{"tool_name":"apply_patch","tool_input":{"patchText":"*** Begin Patch\n*** Update File: a.py\n@@\n-secret\n*** End Patch"}}"#)?
+        assert event.content == .None
+    }
+}
+
+test "input must be a JSON object" {
+    for (input, message) in [
+        ("[1]", "Malformed hook payload: expected JSON object"),
+        ("null", "Malformed hook payload: expected JSON object"),
+        ("{\"a\":", "Malformed hook JSON payload: "),
+        ("{\"a\":[{\"b\":1e400}]}", "Malformed hook JSON payload: number out of range"),
+        ("{} x", "Malformed hook JSON payload: "),
+        ("{\"a\":\"\\ud800\"}", "Malformed hook JSON payload: "),
+    ] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(input)
+            let failure = try { let _ = read_payload()?; "" } catch { BadPayload { message } => message.clone() }
+            assert failure.starts_with(message)
+        }
+    }
+}
+
+test "invalid text is refused and empty input is an empty object" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(b"{\"a\":\"\xff\"}")
+        let failure = try { let _ = read_payload()?; "" } catch { BadPayload { message } => message.clone() }
+        assert failure == "Failed to read hook input: stream did not contain valid UTF-8"
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(" \n")
+        assert read_payload()?.root().get("a") is .None
+    }
+}
+
+test "nesting is limited where serde_json limits it" {
+    for (depth, accepted) in [(126u64, true), (127u64, false)] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"a\":${std.text.repeat("[", depth)}${std.text.repeat("]", depth)}}")
+            assert (try read_payload()).is_ok() == accepted
+        }
+    }
+}

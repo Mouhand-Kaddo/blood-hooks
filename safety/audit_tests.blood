@@ -1,0 +1,56 @@
+namespace blood_hooks.safety
+
+priv layer SoleUser: blood_hooks.host.Owner {
+    fn effective_user() -> u32 { 1000 }
+    fn of_open_file(_fd: std.os.Fd) -> Option<u32> { .Some(1000) }
+    fn of_path(_path: str) -> Option<u32> { .Some(1000) }
+}
+
+priv fn logged(command: str, rules: Rules) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, blood_hooks.host.Owner } fails { std.sys.IoError, std.Malformed } {
+    let event = shell_event(command, .None)
+    record_decision(event, evaluate(event, rules), rules)
+    std.sys.Fs.read_text("/home/me/log/audit.jsonl")?
+}
+
+test "the log names what happened without quoting it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SoleUser } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let line = logged("sudo /bin/echo hunter2 > /tmp/leak/.env", Rules { audit_log: .Some("~/log/audit.jsonl") })?
+        assert line == "{\"ts\":0,\"agent\":\"claude\",\"session\":null,\"event\":\"PreToolUse\",\"tool\":\"Tool\",\"decision\":\"deny\",\"detail\":\"protected_path\",\"cmd\":\"echo\",\"path\":null}\n"
+    }
+}
+
+test "the log quotes commands and reasons when asked to" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SoleUser } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let line = logged("cat .env", Rules { audit_log: .Some("~/log/audit.jsonl"), audit_log_commands: true })?
+        assert line.contains("\"detail\":\"Accessing .env file is blocked: .env\"") && line.contains("\"cmd\":\"cat .env\"")
+    }
+}
+
+test "without a log path nothing is written" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SoleUser } {
+        let event = shell_event("cat .env", .None)
+        record_decision(event, .Allow, Rules {})
+        record_decision(event, .Allow, Rules { audit_log: .Some("") })
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "every reason has a category" {
+    for (reason, category) in [
+        ("Accessing sensitive credential/key file is blocked: x", "protected_path"),
+        ("Refusing to write Slack bot token (xoxb-...) into file", "secret_in_content"),
+        ("Matched custom blocked pattern: x", "custom_rule"),
+        ("`pkill -f` would match itself", "self_match_unrewritable"),
+        ("Force-pushing to main/master without --force-with-lease is blocked", "git_safety"),
+        ("Catastrophic recursive rm blocked on target: / (a system directory)", "destructive_rm"),
+        ("Disk formatting / partitioning command blocked: fdisk", "destructive_disk"),
+        ("Piping remote download (curl/wget) directly into a shell/interpreter is blocked", "remote_shell_pipe"),
+        ("Shell command nesting exceeded maximum inspection depth", "nesting_depth_exceeded"),
+        ("Package publish requires explicit confirmation: npm publish", "package_publish"),
+        ("Fork bomb pattern detected", "policy_triggered"),
+    ] {
+        assert reason_category(reason) == category
+    }
+}

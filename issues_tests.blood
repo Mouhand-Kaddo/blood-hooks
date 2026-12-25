@@ -1,0 +1,62 @@
+namespace blood_hooks.issues
+
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = parse_report(text)?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "a report keeps multiline fields" {
+    let report = parse_report("title: Flaky login test\nhappened: Failed twice\n  then: passed\nreproduce:\nrun `make test`\n\nrepeat\ncost: 10 minutes\n")?
+    assert report.title == "Flaky login test"
+    assert report.happened == "Failed twice\n  then: passed"
+    assert report.reproduce == "run `make test`\n\nrepeat"
+    assert report.cost == "10 minutes"
+}
+
+test "a refused report names what is wrong" {
+    assert refusal("title: x\nhappened: y\ncost:\n") == "missing or empty: reproduce, cost"
+    assert refusal("title: x\ntitle: y") == "`title:` appears twice"
+    assert refusal("no field\ntitle: x") == "the report must start with a field such as `title:`"
+    assert refusal("title: x\ny\nhappened: a\nreproduce: b\ncost: c") == "`title:` must be one line"
+    assert refusal("") == "missing or empty: title, happened, reproduce, cost"
+}
+
+test "reads an issue file the Rust version wrote" {
+    let issue = std.json.decode<Issue>("""
+{
+  "id": 7,
+  "title": "Stale \\"docs\\" — é",
+  "happened": "a\\nb",
+  "reproduce": "c",
+  "cost": "d",
+  "repo": "/work/shop",
+  "commit": null,
+  "created_at": 1798177718,
+  "closed_at": 1798177719,
+  "close_note": "pinned"
+}
+""")?
+    assert issue.title == "Stale \"docs\" — é"
+    assert issue.happened == "a\nb"
+    assert issue.commit.is_none()
+    assert summary(issue, 1798177718 + 7200) == "#7  2h  shop  Stale \"docs\" — é [closed]"
+}
+
+test "issue numbers are plain and fit the file format" {
+    assert parse_id("#12")? == 12
+    assert parse_id("4294967295")? == 4294967295
+    assert issue_number("4294967296").is_none()
+    assert issue_number("99999999999999999999999").is_none()
+    assert issue_number("").is_none()
+    assert issue_number("-1").is_none()
+    assert issue_number(".new-1").is_none()
+}
+
+test "age uses one unit" {
+    assert age(0, 59) == "0m"
+    assert age(0, 3600) == "1h"
+    assert age(0, 90_000) == "1d"
+    assert age(10, 0) == "0m"
+}

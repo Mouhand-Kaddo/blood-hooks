@@ -1,0 +1,122 @@
+namespace blood_hooks.host
+
+priv layer OwnedByUser: Owner {
+    fn effective_user() -> u32 { 1000 }
+    fn of_open_file(_fd: std.os.Fd) -> Option<u32> { .Some(1000) }
+    fn of_path(_path: str) -> Option<u32> { .Some(1000) }
+}
+
+priv layer OwnedByRoot: Owner {
+    fn effective_user() -> u32 { 1000 }
+    fn of_open_file(_fd: std.os.Fd) -> Option<u32> { .Some(0) }
+    fn of_path(_path: str) -> Option<u32> { .Some(0) }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.FsSys.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+test "hashes are FNV-1a with sixteen digits" {
+    assert fnv1a_hex([]) == "cbf29ce484222325"
+    assert fnv1a_hex(std.bytes.of_str("a")) == "af63dc4c8601ec8c"
+    assert fnv1a_hex(std.bytes.of_str("foobar")) == "85944171f73967e8"
+}
+
+test "object ids are shortened only when they are hexadecimal" {
+    assert abbreviate_oid("04afeda1234567890\n", 7) == .Some("04afeda")
+    assert abbreviate_oid("04afeda", 12) == .Some("04afeda")
+    assert abbreviate_oid("04afed", 7) == .None
+    assert abbreviate_oid("éééééééé", 7) == .None
+    assert abbreviate_oid("none", 7) == .None
+}
+
+test "cache dir follows XDG, then HOME, then the temporary directory" {
+    provide { std.sys.Env.Test, OwnedByUser } {
+        assert cache_dir() == "/tmp/blood-hooks-cache-1000"
+        std.sys.Env.Test.set("TMPDIR", "/var/tmp")
+        assert cache_dir() == "/var/tmp/blood-hooks-cache-1000"
+        std.sys.Env.Test.set("HOME", "/home/a")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "")
+        assert cache_dir() == "/home/a/.cache/blood-hooks"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg")
+        assert cache_dir() == "/xdg/blood-hooks"
+    }
+}
+
+test "finds the repository above a directory, through a worktree link too" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/src/deep")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        let above = inspect_git("/repo/src/deep")
+        assert above.root == "/repo"
+        assert above.head == "ref: refs/heads/main"
+        assert above.index_mtime == 0
+
+        std.sys.Fs.make_dir_all("/tree")?
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/tree")?
+        std.sys.write_text("/tree/.git", "gitdir: ../repo/.git/worktrees/tree\n")?
+        std.sys.write_text("/repo/.git/worktrees/tree/HEAD", "04afeda1234567890\n")?
+        assert inspect_git("/tree").head == "04afeda1234567890"
+
+        let outside = inspect_git("/elsewhere/x")
+        assert outside.root == "/elsewhere/x"
+        assert outside.head == "none"
+    }
+}
+
+test "files that belong to someone else are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process = std.sys.SystemProcess, OwnedByRoot } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/log", "old\n")?
+        assert !ensure_private_dir("/state")
+        assert !is_private_file("/state/log")
+        assert !append_private_lines("/state/log", ["new"])
+        assert !write_private_file("/state", "/state/log", std.bytes.of_str("new"))
+        assert std.sys.Fs.read_text("/state/log")? == "old\n"
+    }
+}
+
+test "private writes create closed files and refuse links and shared places" {
+    provide { std.sys.Host, Owner.Live, OwnerCalls } {
+        let temporary = std.r#test.TempDir.with_prefix("blood-hooks-host")?
+        defer temporary.close_quiet()
+        let state = temporary.join("a/b")?
+        let target = temporary.join("a/b/cache.json")?
+        assert write_private_file(state, target, std.bytes.of_str("hello"))
+        assert write_private_file(state, target, std.bytes.of_str("again"))
+        assert is_private_file(target)
+        assert std.sys.Fs.read_text(target)? == "again"
+        assert std.sys.Fs.stat(target)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat(temporary.join("a")?)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.list(state)?.len() == 1
+
+        let log = temporary.join("logs/audit.jsonl")?
+        assert append_private_lines(log, ["one", "two"])
+        set_mode(log, 0o644)?
+        assert append_private_lines(log, ["three"])
+        assert std.sys.Fs.read_text(log)? == "one\ntwo\nthree\n"
+        assert std.sys.Fs.stat(log)?.mode & 0o777 == 0o600
+
+        let link = temporary.join("logs/link.jsonl")?
+        std.sys.Fs.symlink(log, link)?
+        assert !append_private_lines(link, ["four"])
+        assert !is_private_file(link)
+        let dangling = temporary.join("logs/dangling.jsonl")?
+        std.sys.Fs.symlink(temporary.join("logs/made")?, dangling)?
+        assert !append_private_lines(dangling, ["four"])
+        assert !std.sys.Fs.exists(temporary.join("logs/made")?)?
+
+        set_mode(log, 0o666)?
+        assert !append_private_lines(log, ["four"])
+        assert std.sys.Fs.read_text(log)? == "one\ntwo\nthree\n"
+
+        let linked_dir = temporary.join("linked")?
+        std.sys.Fs.symlink(state, linked_dir)?
+        assert !ensure_private_dir(linked_dir)
+        set_mode(state, 0o777)?
+        assert !ensure_private_dir(state)
+    }
+}

@@ -1,0 +1,203 @@
+namespace blood_hooks.self_match
+
+@derive(Copy)
+priv struct Script { priv range: Range, priv reader: Reader }
+
+/// The part of a command that another shell, or `env -S`, will run as a command of its own.
+priv fn nested_script(program: str, words: [str], places: [Place], reader: Reader) -> Option<Script> fails { CannotRewrite } {
+    match program {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => shell_script(words, places, reader)?,
+        "eval" => eval_script(words, places, reader)?,
+        "env" => env_script(words, places, reader)?,
+        "ssh" => ssh_script(words, places, reader)?,
+        _ => .None,
+    }
+}
+
+priv fn shell_script(words: [str], places: [Place], reader: Reader) -> Option<Script> fails { CannotRewrite } {
+    let runs_command = false
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        if blood_hooks.shell.is_cmd_subst_token(word) {
+            i += 1
+        } else if word == "--" {
+            i += 1
+            break
+        } else if word.starts_with("-") || word.starts_with("+") {
+            let flag = blood_hooks.shell.shell_flag(word)
+            runs_command = runs_command || flag.runs_command
+            i += if flag.takes_next { 2 } else { 1 }
+        } else {
+            break
+        }
+    }
+    if !runs_command || i >= words.len() {
+        return .None
+    }
+    .Some(script_in(places[i..i + 1], reader, may_run_process_search(words[i]))?)
+}
+
+priv fn eval_script(words: [str], places: [Place], reader: Reader) -> Option<Script> fails { CannotRewrite } {
+    let i: u64 = 0
+    while i < words.len() && blood_hooks.shell.is_cmd_subst_token(words[i]) {
+        i += 1
+    }
+    if i < words.len() && words[i] == "--" {
+        i += 1
+    }
+    if i >= words.len() {
+        return .None
+    }
+    .Some(script_in(places[i..places.len()], reader, any_may_run_process_search(words[i..words.len()]))?)
+}
+
+priv fn ssh_script(words: [str], places: [Place], reader: Reader) -> Option<Script> fails { CannotRewrite } {
+    let i: u64 = 0
+    while i < words.len() && (blood_hooks.shell.is_cmd_subst_token(words[i]) || words[i].starts_with("-")) {
+        i += if ssh_option_takes_next(words[i]) { 2 } else { 1 }
+    }
+    let remote = i + 1
+    if remote >= words.len() {
+        return .None
+    }
+    let mentions = false
+    for word in words[remote..words.len()] {
+        mentions = mentions || mentions_process_search(word)
+    }
+    .Some(script_in(places[remote..places.len()], reader, mentions)?)
+}
+
+priv fn ssh_option_takes_next(word: str) -> bool {
+    word is "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L" | "-l" | "-m" | "-O" | "-o" | "-p" | "-Q" | "-R" | "-S" | "-W" | "-w"
+}
+
+priv fn env_script(words: [str], places: [Place], reader: Reader) -> Option<Script> fails { CannotRewrite } {
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        if word == "--" {
+            return .None
+        }
+        if blood_hooks.shell.is_cmd_subst_token(word) {
+            i += 1
+            continue
+        }
+        if word == "--split-string" {
+            return env_split_script(words[i + 1..words.len()], places[i + 1..places.len()], reader)?
+        }
+        if word.starts_with("--split-string=") {
+            return refuse_attached_split(words[i..words.len()])?
+        }
+        if word is "--unset" | "--chdir" | "--argv0" {
+            i += 2
+            continue
+        }
+        if word.starts_with("--") || blood_hooks.shell.is_env_assignment(word) {
+            i += 1
+            continue
+        }
+        match blood_hooks.shell.env_option(word) {
+            .SplitNext => return env_split_script(words[i + 1..words.len()], places[i + 1..places.len()], reader)?,
+            .SplitAttached { .. } => return refuse_attached_split(words[i..words.len()])?,
+            .TakesNext => { i += 2 }
+            .Flag => { i += 1 }
+            .NotAnOption => return .None,
+        }
+    }
+    .None
+}
+
+priv fn refuse_attached_split(words: [str]) -> Option<Script> fails { CannotRewrite } {
+    if any_may_run_process_search(words) {
+        fail CannotRewrite {}
+    }
+    .None
+}
+
+/// `words` starts with the string `env -S` splits; the rest are appended to the command it holds.
+priv fn env_split_script(words: [str], places: [Place], reader: Reader) -> Option<Script> fails { CannotRewrite } {
+    if words.len() == 0 {
+        return .None
+    }
+    if words.len() == 1 && places[0].quoted is .Some(range) {
+        return .Some(Script { range, reader: .EnvSplit })
+    }
+    if mentions_process_search(words[0]) {
+        fail CannotRewrite {}
+    }
+    let rest = words[1..words.len()]
+    let rest_places = places[1..places.len()]
+    let rest_may_search = any_may_run_process_search(rest)
+    let split: Vec<str> = ["env"]
+    split.append_move(blood_hooks.shell.split_env_words(words[0]))
+    let .Some(at) = blood_hooks.shell.program_index(split) else {
+        if !rest_may_search {
+            return .None
+        }
+        return .Some(Script { range: covering(rest_places), reader: reader_below(reader, 0, true)? })
+    }
+    let program = blood_hooks.shell.basename(split[at])
+    if program is "pkill" | "pgrep" {
+        fail CannotRewrite {}
+    }
+    if !rest_may_search {
+        return .None
+    }
+    if (program is "sh" | "bash" | "zsh" | "dash" | "ksh") && any_runs_command(split.view_of()[at + 1..split.len()]) {
+        return .Some(script_in(rest_places[0..1], reader, true)?)
+    }
+    if runs_its_arguments(program) {
+        fail CannotRewrite {}
+    }
+    .None
+}
+
+priv fn any_runs_command(words: [str]) -> bool {
+    for word in words {
+        if blood_hooks.shell.shell_flag(word).runs_command {
+            return true
+        }
+    }
+    false
+}
+
+priv fn runs_its_arguments(program: str) -> bool {
+    program is "sh" | "bash" | "zsh" | "dash" | "ksh" | "eval" | "ssh" | "sudo" | "doas" | "env" | "command" | "builtin" | "time" | "nohup" | "exec" | "nice" | "timeout"
+}
+
+priv fn any_may_run_process_search(words: [str]) -> bool {
+    for word in words {
+        if may_run_process_search(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// The script held by `places`: the inside of a lone quoted word, or else all of them one level down.
+priv fn script_in(places: [Place], reader: Reader, may_search: bool) -> Script fails { CannotRewrite } {
+    if places.len() == 1 && places[0].quoted is .Some(range) {
+        return Script { range, reader: reader_below(reader, 0, may_search)? }
+    }
+    Script { range: covering(places), reader: reader_below(reader, 1, may_search)? }
+}
+
+priv fn covering(places: [Place]) -> Range {
+    if places.len() == 0 {
+        return Range { start: 0, end: 0 }
+    }
+    Range { start: places[0].start, end: places[places.len() - 1].end }
+}
+
+priv fn reader_below(reader: Reader, levels: u8, may_search: bool) -> Reader fails { CannotRewrite } {
+    match reader {
+        .Shell(level) => .Shell(level + levels),
+        .EnvSplit => {
+            if may_search {
+                fail CannotRewrite {}
+            }
+            .Shell(levels)
+        }
+    }
+}

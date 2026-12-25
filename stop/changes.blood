@@ -1,0 +1,123 @@
+namespace blood_hooks.stop
+
+/// The files a launcher says this agent owns. Only `isolated` ones may be rewritten.
+priv struct Scope { owned_files: Set<str>, isolated: bool }
+
+priv struct Changes {
+    files: Vec<str>,
+    untracked: Set<str>,
+    deleted: Vec<str>,
+    head: Option<str>,
+}
+
+priv fn read_scope(payload: std.json.DocNode) -> Option<Scope> fails { Problem } {
+    let .Some(node) = first_of(payload, "blood_hooks", "agent_hook") else { return .None }
+    let .Some(scope) = parse_scope(node) else { fail Problem { message: "Invalid blood_hooks scope" } }
+    .Some(scope)
+}
+
+priv fn first_of(node: std.json.DocNode, name: str, older_name: str) -> Option<std.json.DocNode> from { node } {
+    if node.get(name) is .Some(found) { return .Some(found) }
+    node.get(older_name)
+}
+
+priv fn parse_scope(node: std.json.DocNode) -> Option<Scope> {
+    let owned = node.get("owned_files")?
+    if !owned.is_array() { return .None }
+    let scope = Scope { owned_files: Set.new(), isolated: false }
+    let files = owned.elems()
+    while files.next(owned) is .Some(file) { scope.owned_files.insert(file.as_str()?) }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if field.key_eq("isolated") { scope.isolated = field.value.as_bool()? } else if !field.key_eq("owned_files") { return .None }
+    }
+    .Some(scope)
+}
+
+priv fn git(root: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command("git")
+    std.sys.in_dir(mut command, root)
+    command.args = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
+    for arg in args { command.args.push(arg.clone()) }
+    command
+}
+
+priv fn find_changes(payload: std.json.Doc, root: str, rules: blood_hooks.safety.Rules, scope: Option<Scope>) -> Changes needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let status = try { std.sys.run_bytes(git(root, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all"]), 0)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "git status: $kind" },
+    }
+    if status.status != .Code(0) { fail Problem { message: "git status failed (${exit_text(status.status)})" } }
+
+    let changes = Changes { files: [], untracked: Set.new(), deleted: [], head: .None }
+    let work: Option<SessionWork> = .None
+    let work_loaded = false
+    let repo: Option<str> = .Some(root.clone())
+    let listed: [u8] = status.stdout
+    let at: u64 = 0
+    while at < listed.len {
+        let start = at
+        let end = std.bytes.find_byte(listed, start, listed.len, 0)
+        at = end + 1
+        if end == start { continue }
+        if end - start < 3 { fail Problem { message: "Invalid git status" } }
+        let file = try { std.text.from_utf8_slice(listed[start + 3..end])? } catch {
+            std.Malformed { .. } => fail Problem { message: "Non-UTF8 path in git status" },
+        }
+        let is_untracked = listed[start] == '?' && listed[start + 1] == '?'
+        if file.starts_with(".claude/") || language_of(file) is .None { continue }
+        if is_untracked && is_dependency_or_build_path(file) { continue }
+        if blood_hooks.safety.protected_path_reason(file, repo, rules).is_some() { continue }
+        if listed[start] == 'D' || listed[start + 1] == 'D' {
+            changes.deleted.push(file)
+            continue
+        }
+
+        let path = std.path.join(root, file)
+        let found = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { kind, .. } => fail Problem { message: "$file: $kind" } }
+        if !(found.kind is .File) || (real_path(path) ?? "") != path { continue }
+        if scope is .Some(owned) {
+            if !owned.owned_files.contains(file) { continue }
+        } else {
+            if !work_loaded {
+                work = load_session_work(payload)
+                work_loaded = true
+            }
+            if work is .Some(session) {
+                if !session_changed(session, path, found) { continue }
+            }
+        }
+        if (if scope is .Some(owned) { owned.isolated } else { false }) && found.nlink != 1 {
+            fail Problem { message: "Refusing to format hard-linked file $file" }
+        }
+        if is_untracked { changes.untracked.insert(file.clone()) }
+        changes.files.push(file)
+    }
+    if !changes.files.is_empty() { changes.head = head_commit(root)? }
+    changes
+}
+
+priv fn head_commit(root: str) -> Option<str> needs { std.sys.Process } fails { Problem } {
+    let output = try { std.sys.run_bytes(git(root, ["rev-parse", "-q", "--verify", "HEAD"]), 0)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$kind" },
+    }
+    match output.status {
+        .Code(0) => .Some(std.text.trim(std.sys.decode_utf8_lossy(output.stdout))),
+        .Code(1) => .None,
+        _ => fail Problem { message: "Cannot determine HEAD" },
+    }
+}
+
+/// `path` without symbolic links, or `.None` when nothing stands there.
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.exists(real)? { .Some(real) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_dependency_or_build_path(path: str) -> bool {
+    for part in path.split("/") {
+        if part is "node_modules" | ".venv" | "venv" | "site-packages" | "__pycache__" | "vendor" | "target" | "dist" | "build" | ".next" { return true }
+    }
+    false
+}

@@ -1,0 +1,67 @@
+namespace blood_hooks.shell
+
+priv fn masked_text(command: str) -> str {
+    let masked = mask_heredocs(command)
+    assert masked.text.len() == command.len()
+    assert !masked.depth_exceeded
+    masked.text
+}
+
+test "a body and its closing line turn into spaces" {
+    assert masked_text("cat <<EOF\nhé\nEOF\nls") == "cat <<EOF\n   \n   \nls"
+    assert masked_text("cat <<-E\n\ta\n\tE\r\nb") == "cat <<-E\n  \n   \nb"
+    assert masked_text("cat <<E\n\tE\nb") == "cat <<E\n  \n "
+    assert masked_text("cat <<''\nab\n\necho ok") == "cat <<''\n  \n\necho ok"
+    assert masked_text("cat <<A <<B; x\na\nA\nb\nB\nc") == "cat <<A <<B; x\n \n \n \n \nc"
+}
+
+test "delimiters are read the way the shell unquotes them" {
+    assert masked_text("cat <<$$'E\\x4fF'\nhi\nEOF\nls") == "cat <<$$'E\\x4fF'\n  \n   \nls"
+    assert masked_text("cat <<$$'EOF\\x00extra'\nhi\nEOF\nls") == "cat <<$$'EOF\\x00extra'\n  \n   \nls"
+    assert masked_text("cat <<\"a\\b\"\nhi\na\\b\nls") == "cat <<\"a\\b\"\n  \n   \nls"
+    assert masked_text("cat <<\\é\nhi\né\nls") == "cat <<\\é\n  \n  \nls"
+    assert masked_text("cat <<E\\\nOF\nhi\nEOF\nls") == "cat <<E\\\nOF\n  \n   \nls"
+    assert masked_text("cat <<\"E\\\nOF\"\nhi\nEOF\nls") == "cat <<\"E\\\nOF\"\n  \n   \nls"
+}
+
+test "a << that opens no heredoc leaves the text alone" {
+    for command in [
+        "cat <<<EOF\nls",
+        "echo $$((1 << 2))\nls",
+        "((1<<2))\nls",
+        "echo $$(( 1 << \"2\"\n+ $$(ls) ))",
+        "a[1<<2]=0\nls",
+        "a[1<<2]+=0\nls",
+        "echo $${x:-<<EOF}\nls",
+        "echo $${x:-<<'EOF'}\nls",
+        "echo \"1 << x\"\nls",
+        "echo '\n<<EOF\n'\nls",
+        "# a << b\nls",
+        "echo a[ # '\necho ']' ; echo ' <<EOF\n'\nls",
+        "echo $${x:-{} # '\necho '}' ; echo ' <<EOF\n'\nls",
+        "cat <<\nls",
+    ] {
+        assert masked_text(command) == command
+    }
+}
+
+test "a heredoc opens inside a substitution and after a case pattern" {
+    assert masked_text("a=\"$$(cat <<E\nx\"\nE\n)\"\nls") == "a=\"$$(cat <<E\n  \n \n)\"\nls"
+    assert masked_text("$$(foo\ncase x in x) cat <<E;; esac)\n)\nE\nls") == "$$(foo\ncase x in x) cat <<E;; esac)\n \n \nls"
+}
+
+test "substitutions in an unquoted body are reported with their place" {
+    let command = "cat <<EOF\né$$(a) `b \\`c\\`` \\$$(d) $$((1))\nEOF\n"
+    let masked = mask_heredocs(command)
+    assert masked.substitutions == ["a", "b `c`"]
+    let places = [command[span.0..span.1].clone() for span in masked.substitution_spans]
+    assert places == ["a", "b \\`c\\`"]
+    assert mask_heredocs("cat <<E\n$$(a)").substitutions == ["a"]
+    assert mask_heredocs("cat <<'E'\n$$(a)\nE").substitutions.is_empty()
+}
+
+test "a body nested too deep is flagged" {
+    let deep = std.text.repeat("$$(", 250)
+    assert mask_heredocs("cat <<E\n$deep\nE").depth_exceeded
+    assert !mask_heredocs(deep).depth_exceeded
+}
