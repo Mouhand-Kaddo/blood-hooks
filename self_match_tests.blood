@@ -32,8 +32,20 @@ test "leaves commands that cannot match themselves alone" {
     assert rewritten(r#"pkill -f "[m]anage.py">|/dev/null"#) == "unchanged"
 }
 
+test "brackets after a leading variable" {
+    assert rewritten(r#"pkill -f "$S/chain2.sh""#) == r#"pkill -f "$S/[c]hain2.sh""#
+    assert rewritten(r#"pkill -f "${S}/tap.py""#) == r#"pkill -f "${S}/[t]ap.py""#
+    assert rewritten(r#"pgrep -f $SP/specbin"#) == r"pgrep -f $SP/\[s]pecbin"
+    assert rewritten(r#"pkill -f ${BAR}foo"#) == r"pkill -f ${BAR}\[f]oo"
+    assert rewritten(r#"pkill -f "$A/one|$B/two""#) == r#"pkill -f "$A/[o]ne|$B/[t]wo""#
+}
+
 test "refuses patterns it cannot bracket" {
     assert rewritten(r#"pgrep -f "$PAT""#) == "refused"
+    assert rewritten(r#"pgrep -af "$S/""#) == "refused"
+    assert rewritten(r#"pkill -f "$1/run""#) == "refused"
+    assert rewritten(r#"pkill -f "${S:-x}/run""#) == "refused"
+    assert rewritten(r#"pkill -f '$S/run'"#) == "refused"
     assert rewritten("pkill -f '.*celery'") == "refused"
     assert rewritten("pkill -f '(a|b)'") == "refused"
     assert rewritten(r#"pkill -f "foo|""#) == "refused"

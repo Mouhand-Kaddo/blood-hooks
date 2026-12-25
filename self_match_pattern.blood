@@ -122,9 +122,10 @@ priv fn bracket_pattern(text: str, pattern: Range, reader: Reader, mut brackets:
     let in_set = false
     let set_is_empty = false
     let escaped = false
+    let resume = pattern.start
     for i in pattern.start..pattern.end {
         let byte = bytes[i]
-        if is_continuation(byte) {
+        if i < resume || is_continuation(byte) {
             continue
         }
         if quote is .Some(open) {
@@ -151,6 +152,11 @@ priv fn bracket_pattern(text: str, pattern: Range, reader: Reader, mut brackets:
             in_set = true
             set_is_empty = true
             at_start = false
+        } else if at_start && byte == '$' && expands(reader, quote) {
+            resume = variable_end(bytes, i, pattern.end)
+            if resume == i {
+                fail CannotRewrite {}
+            }
         } else if at_start && byte != '^' {
             if !is_bracketable(byte) {
                 fail CannotRewrite {}
@@ -164,6 +170,39 @@ priv fn bracket_pattern(text: str, pattern: Range, reader: Reader, mut brackets:
     if at_start {
         fail CannotRewrite {}
     }
+}
+
+priv fn expands(reader: Reader, quote: Option<u8>) -> bool {
+    let is_outermost = match reader {
+        .Shell(level) => level == 0,
+        .EnvSplit => false,
+    }
+    is_outermost && !(quote is .Some('\''))
+}
+
+/// The place after `$NAME` or `${NAME}` and one following slash, or `start` when it is anything else.
+/// The shell's own command line holds the name and not its value, so a bracket after it is enough.
+priv fn variable_end(bytes: [u8], start: u64, end: u64) -> u64 {
+    let braced = peek(bytes, start + 1) == '{'
+    let first = if braced { start + 2 } else { start + 1 }
+    let i = first
+    while i < end && is_name_byte(peek(bytes, i)) {
+        i += 1
+    }
+    if i == first || is_digit(peek(bytes, first)) {
+        return start
+    }
+    if braced {
+        if peek(bytes, i) != '}' {
+            return start
+        }
+        i += 1
+    }
+    if i < end && peek(bytes, i) == '/' { i + 1 } else { i }
+}
+
+priv fn is_name_byte(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || is_digit(byte) || byte == '_'
 }
 
 priv fn opening_bracket(reader: Reader, in_quotes: bool) -> view str {

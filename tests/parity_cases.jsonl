@@ -885,7 +885,6 @@
 {"rule": "self match", "command": "pkill -f `cat name`"}
 {"rule": "self match", "command": "pkill -f foo$BAR"}
 {"rule": "self match", "command": "pkill -f \"foo${BAR}\""}
-{"rule": "self match", "command": "pkill -f ${BAR}foo"}
 {"rule": "self match", "command": "pkill -f 'it'\"'\"'s'"}
 {"rule": "self match", "command": "pkill -f a\\ b"}
 {"rule": "self match", "command": "pkill -f \"a\\\"b\""}

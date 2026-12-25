@@ -8,12 +8,12 @@ It needs Blood 0.0.23. Blood is a pre-alpha language and its compiler has known 
 
 The pre-tool check takes about 0.21 ms from launch to exit on a short command and 0.28 ms on a long chain, against 0.45 ms and 0.49 ms for agent-hook 0.2.0. The binary is 452 KB against 973 KB. `tools/bench.sh` measures both.
 
-It differs from agent-hook on purpose in two places, both stricter: a symlink whose target is not valid UTF-8 is refused, and so is a rules file that is not a JSON object.
+It differs from agent-hook on purpose in three places. Two are stricter: a symlink whose target is not valid UTF-8 is refused, and so is a rules file that is not a JSON object. One is looser: a `pkill -f` or `pgrep -f` pattern that starts with a variable, such as `$DIR/run.sh`, is rewritten instead of refused.
 
 ## Subcommands
 
 - `pre-tool` checks a tool call before it runs.
-  - Rewrites `pkill -f` / `pgrep -f` patterns so they cannot match the calling shell (`manage.py` becomes `[m]anage.py`).
+  - Rewrites `pkill -f` / `pgrep -f` patterns so they cannot match the calling shell (`manage.py` becomes `[m]anage.py`, and `$DIR/run.sh` becomes `$DIR/[r]un.sh`).
   - Denies recursive deletes (`rm -r`, or `find` with `-delete` or `-exec rm`) of system directories, the home directory, the whole working directory and `trusted_roots`. Asks before one removes any other visible top-level folder in the home directory. A `find` narrowed by a test such as `-name` is allowed.
   - Denies disk formatting, `dd` to block devices, and git commands that lose work: `git push --force` to main/master or deleting them, `git reset --hard`, `git clean -f`, and `git checkout` or `git restore` of the whole tree.
   - Denies running a download unread: `curl … | bash`, `bash <(curl …)`, `bash -c "$(curl …)"`. A download piped into a program that only parses it (`curl … | python3 -c …`) is allowed.
