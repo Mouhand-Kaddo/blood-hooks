@@ -64,7 +64,7 @@ test "OpenCode and Pi share one protocol" {
 
 test "a refusal that cannot be written still blocks" {
     provide { std.sys.Stdio.Full, std.sys.Env.Test } {
-        let event = normalize(.Some(.Claude), "PreToolUse", std.json.Doc.new())
+        let event = normalize(.Some(.Claude), "PreToolUse", blood_hooks.json.Document.new())
         assert emit(event, .Deny { reason: "no" }, false) == 2
         assert emit(event, .Allow, false) == 0
     }

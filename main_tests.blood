@@ -6,10 +6,16 @@ priv layer SameUser: blood_hooks.host.Owner {
     fn of_path(_path: str) -> Option<u32> { .Some(1000) }
 }
 
+priv layer NoPrograms: blood_hooks.host.Children {
+    fn run(command: blood_hooks.host.Command, _input: [u8]) -> blood_hooks.host.Finished fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, command.program)
+    }
+}
+
 priv struct Finished { priv status: u8, priv out: str, priv err: str }
 
 priv fn finish(args: [str], input: str) -> Finished needs { std.sys.Process } fails { std.Malformed } {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, SameUser } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, SameUser, NoPrograms } {
         std.sys.Stdio.Capture.feed_text(input)
         let status = run(args)
         Finished { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }

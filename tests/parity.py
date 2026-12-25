@@ -23,8 +23,8 @@ SHOWN_CASES = 20
 PARSE_ERROR_WORDING = [
     (re.compile(r"(Malformed hook JSON payload: ).*", re.DOTALL), r"\1<parse error>"),
     (
-        re.compile(r"(invalid JSON in (?:config )?'[^']*': ).*?(; using defaults|$)", re.MULTILINE),
-        r"\1<parse error>\2",
+        re.compile(r"(invalid JSON in (?:config )?'[^']*')(?:: .*?)?(; using defaults|$)", re.MULTILINE),
+        r"\1: <parse error>\2",
     ),
 ]
 

@@ -6,28 +6,36 @@ priv const MAX_LINKS: u64 = 16
 pub fn protected_path_reason(path: str, cwd: Option<str>, rules: Rules) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let spelled = spelling_reason(path, rules)
     if spelled is .Some(_) { return spelled }
-    let target = physical_target(path, cwd)
+    let .Some(target) = physical_target(path, cwd) else {
+        return .Some("Accessing a link whose target cannot be read is blocked: $path")
+    }
     if target == path { return .None }
     let .Some(reason) = spelling_reason(target, rules) else { return .None }
     .Some("$reason (via $path)")
 }
 
-/// Where `path` leads once links are followed, even when nothing stands there yet.
-priv fn physical_target(path: str, cwd: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+/// Where `path` leads once links are followed, even when nothing stands there yet. `.None` when a link
+/// on the way cannot be read.
+priv fn physical_target(path: str, cwd: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let candidate = join_path(cwd ?? "", expand_tilde(path))
     for _step in 0..MAX_LINKS {
-        if canonical_path(candidate) is .Some(physical) { return physical.clone() }
+        if canonical_path(candidate) is .Some(physical) { return .Some(physical.clone()) }
         let folder = if parent_path(candidate) is .Some(parent) { parent.to_owned() } else { "." }
         if link_target(candidate) is .Some(target) {
             candidate = join_path(folder, target)
             continue
         }
+        if is_link(candidate) { return .None }
         if file_name(candidate) is .Some(name) && canonical_path(folder) is .Some(physical_folder) {
-            return join_path(physical_folder, name)
+            return .Some(join_path(physical_folder, name))
         }
-        return candidate
+        return .Some(candidate)
     }
-    candidate
+    .Some(candidate)
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
 }
 
 /// What the link at `path` points to, or `.None` when no link stands there.

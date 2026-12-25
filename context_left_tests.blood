@@ -46,10 +46,10 @@ test "counts down to whichever limit comes first" {
 }
 
 test "prefers the window saved for the model" {
-    let settings = std.json.Doc.parse(r#"{"autoCompactWindow":500000,"modelSettings":{"claude-opus-5-6":{"autoCompactWindow":300000}}}"#)?
-    assert window_from_settings(settings, "claude-opus-5-6") == .Some(300000)
-    assert window_from_settings(settings, "claude-sonnet-5-6") == .Some(500000)
-    assert window_from_settings(std.json.Doc.new(), "x") == .None
+    let settings = blood_hooks.json.Document.parse(r#"{"autoCompactWindow":500000,"modelSettings":{"claude-opus-5-6":{"autoCompactWindow":300000}}}"#)?
+    assert window_from_settings(settings.root(), "claude-opus-5-6") == .Some(300000)
+    assert window_from_settings(settings.root(), "claude-sonnet-5-6") == .Some(500000)
+    assert window_from_settings(blood_hooks.json.Document.new().root(), "x") == .None
 }
 
 test "reads window sizes the way Claude Code does" {
@@ -61,9 +61,9 @@ test "reads window sizes the way Claude Code does" {
 }
 
 test "subagents are measured from their own transcript" {
-    let main = std.json.Doc.parse(r#"{"transcript_path":"/p/session.jsonl"}"#)?
+    let main = blood_hooks.json.Document.parse(r#"{"transcript_path":"/p/session.jsonl"}"#)?
     assert transcript_path(main) == .Some("/p/session.jsonl")
-    let subagent = std.json.Doc.parse(r#"{"transcript_path":"/p/session.jsonl","agent_id":"a1"}"#)?
+    let subagent = blood_hooks.json.Document.parse(r#"{"transcript_path":"/p/session.jsonl","agent_id":"a1"}"#)?
     assert transcript_path(subagent) == .Some("/p/session/subagents/agent-a1.jsonl")
 }
 

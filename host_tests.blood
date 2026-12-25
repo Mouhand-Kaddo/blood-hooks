@@ -120,3 +120,69 @@ test "private writes create closed files and refuse links and shared places" {
         assert !ensure_private_dir(state)
     }
 }
+
+priv fn shell(script: str, dir: str, input: [u8]) -> Finished needs { Children } fails { std.sys.IoError } {
+    Children.run(Command { program: "sh", args: ["-c", script.clone()], dir: dir.clone() }, input)?
+}
+
+priv fn open_descriptors() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
+
+test "a child gets its words, folder and input, and its output and status come back" {
+    provide { Children.Live, ProcessCalls, std.os.Libc } {
+        let echoed = Children.run(Command { program: "printf", args: ["%s|", "a b", "", "$$HOME *"], dir: "/" }, [])?
+        assert echoed.exit == .Code(0)
+        assert echoed.stdout.to_str()? == "a b||$$HOME *|"
+        assert echoed.stderr.is_empty()
+
+        let told = shell("pwd; cat; echo oops >&2; exit 3", "/usr", std.bytes.of_str("fed"))?
+        assert told.exit == .Code(3)
+        assert told.stdout.to_str()? == "/usr\nfed"
+        assert told.stderr.to_str()? == "oops\n"
+    }
+}
+
+test "a child killed by a signal says which, and a closed pipe kills it" {
+    provide { Children.Live, ProcessCalls, std.os.Libc } {
+        assert shell("kill -9 $$$$", "/", [])?.exit == .Signal(9)
+        assert shell("kill -13 $$$$", "/", [])?.exit == .Signal(13)
+    }
+}
+
+test "a program or folder that is missing is an error, not an exit status" {
+    provide { Children.Live, ProcessCalls, std.os.Libc } {
+        assert (try { Children.run(Command { program: "blood-hooks-none", args: [], dir: "/" }, [])?.exit == .Unknown } catch { std.sys.IoError { kind, .. } => kind is .NotFound })
+        assert (try { shell("true", "/blood-hooks-none", [])?.exit == .Unknown } catch { std.sys.IoError { kind, .. } => kind is .NotFound })
+        assert (try { Children.run(Command { program: "/etc/passwd", args: [], dir: "/" }, [])?.exit == .Unknown } catch { std.sys.IoError { kind, .. } => kind is .Denied })
+        assert (try { shell("a\0b", "/", [])?.exit == .Unknown } catch { std.sys.IoError { kind, .. } => kind is .Invalid })
+    }
+}
+
+test "full pipes in every direction do not block" {
+    provide { Children.Live, ProcessCalls, std.os.Libc } {
+        let input = std.bytes.Bytes.zeroed(1_048_576)
+        let flooded = shell("head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; cat", "/", input)?
+        assert flooded.exit == .Code(0)
+        assert flooded.stdout.len() == 2_097_152
+        assert flooded.stderr.len() == 1_048_576
+    }
+}
+
+test "a child that never reads its input is a broken pipe" {
+    provide { Children.Live, ProcessCalls, std.os.Libc } {
+        let input = std.bytes.Bytes.zeroed(1_048_576)
+        assert (try { shell("exit 0", "/", input)?.exit == .Unknown } catch { std.sys.IoError { kind, .. } => kind is .BrokenPipe })
+    }
+}
+
+test "runs leave no descriptor open, whether they work or fail" {
+    provide { std.sys.Host, Children.Live, ProcessCalls, std.os.Libc } {
+        let before = open_descriptors()?
+        for _ in 0..200 {
+            let _ = shell("cat", "/", std.bytes.of_str("x"))?
+            assert (try { shell("true", "/blood-hooks-none", [])?.exit == .Unknown } catch { std.sys.IoError { .. } => true })
+        }
+        assert open_descriptors()? == before
+        let seen = shell("ls /proc/self/fd | wc -l", "/", [])?
+        assert std.text.trim(seen.stdout.to_str()?) == "4"
+    }
+}

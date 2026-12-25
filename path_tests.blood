@@ -1,0 +1,32 @@
+namespace blood_hooks.path
+
+test "joins with one slash and keeps an absolute name" {
+    assert join("/a", "b/c") == "/a/b/c"
+    assert join("/a/", "b") == "/a/b"
+    assert join("/", "b") == "/b"
+    assert join("", "b") == "b"
+    assert join("/a", "/b") == "/b"
+}
+
+test "the parent of a path ends at the root" {
+    assert parent("/a/b") == .Some("/a")
+    assert parent("/a//b/") == .Some("/a")
+    assert parent("/a") == .Some("/")
+    assert parent("a") == .Some("")
+    assert parent("/") == .None
+    assert parent("") == .None
+}
+
+test "names and extensions" {
+    assert file_name("/a/b.py") == "b.py"
+    assert file_name("/a/b/") == "b"
+    assert file_name("/") == ""
+    assert extension("/a.b/c.tar.gz") == "gz"
+    assert extension("/a.b/c") == ""
+    assert extension(".py") == ""
+    assert extension("é.py") == "py"
+    assert extension("a.") == ""
+    assert without_extension("/a.b/c.jsonl") == "/a.b/c"
+    assert without_extension("/a.b/c") == "/a.b/c"
+    assert without_extension("/a.é/") == "/a.é/"
+}

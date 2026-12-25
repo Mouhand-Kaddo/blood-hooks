@@ -1,0 +1,56 @@
+namespace blood_hooks.path
+
+/// `name` below `dir`, or `name` itself when it is absolute.
+pub fn join(dir: view str, name: view str) -> str {
+    if dir.is_empty() || name.starts_with("/") { return name.to_owned() }
+    let joined = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1)
+    joined.push_str(dir)
+    if !dir.ends_with("/") { joined.push_byte('/') }
+    joined.push_str(name)
+    joined.into_str() ?? ""
+}
+
+/// The folder that holds `path`, empty for a bare name; `.None` for the root and for nothing.
+pub fn parent(path: view str) -> Option<view str> {
+    let bytes: [u8] = path
+    let end = without_slashes(bytes, bytes.len)
+    if end == 0 { return .None }
+    let start = name_start(bytes, end)
+    if start == 0 { return .Some(path[0..0]) }
+    .Some(path[0..std.num.max(without_slashes(bytes, start), 1)])
+}
+
+pub fn file_name(path: view str) -> view str {
+    let bytes: [u8] = path
+    let end = without_slashes(bytes, bytes.len)
+    path[name_start(bytes, end)..end]
+}
+
+/// What follows the last dot of the file name, unless the name starts with that dot.
+pub fn extension(path: view str) -> view str {
+    let name = file_name(path)
+    let bytes: [u8] = name
+    let at = bytes.len
+    while at > 0 && bytes[at - 1] != '.' { at -= 1 }
+    if at <= 1 { return name[0..0] }
+    name[at..bytes.len]
+}
+
+/// `path` up to the last dot of its file name.
+pub fn without_extension(path: view str) -> view str {
+    let ending = extension(path)
+    if ending.is_empty() || !path.ends_with(ending) { return path }
+    path[0..path.len() - ending.len() - 1]
+}
+
+priv fn without_slashes(path: [u8], end: u64) -> u64 {
+    let kept = std.num.min(end, path.len)
+    while kept > 0 && path[kept - 1] == '/' { kept -= 1 }
+    kept
+}
+
+priv fn name_start(path: [u8], end: u64) -> u64 {
+    let start = std.num.min(end, path.len)
+    while start > 0 && path[start - 1] != '/' { start -= 1 }
+    start
+}

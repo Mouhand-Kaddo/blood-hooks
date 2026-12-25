@@ -1,20 +1,45 @@
 namespace blood_hooks.stop
 
-/// A formatter or linter the repository is set up for. `program` is `.None` when it is not installed.
-priv struct Check {
-    name: str,
-    program: Option<str>,
-    args: Vec<str>,
-    files: Vec<str>,
+/// A formatter or linter this program can run, with its arguments as a list with one space between words.
+priv struct Tool { name: str, program: str, check_args: str, fix_args: str }
+
+priv const RUFF_FORMAT: Tool = Tool {
+    name: "ruff format",
+    program: "ruff",
+    check_args: "format --no-cache --check --",
+    fix_args: "format --",
 }
+priv const RUFF_CHECK: Tool = Tool {
+    name: "ruff check",
+    program: "ruff",
+    check_args: "check --no-cache --no-fix --output-format concise --",
+    fix_args: "check --fix --output-format concise --",
+}
+priv const BIOME: Tool = Tool {
+    name: "biome",
+    program: "biome",
+    check_args: "check --diagnostic-level=error --",
+    fix_args: "check --write --diagnostic-level=error --",
+}
+priv const PRETTIER: Tool = Tool {
+    name: "prettier",
+    program: "prettier",
+    check_args: "--check --ignore-unknown --",
+    fix_args: "--write --ignore-unknown --",
+}
+priv const ESLINT: Tool = Tool { name: "eslint", program: "eslint", check_args: "--quiet --", fix_args: "--fix --quiet --" }
+priv const GOFMT: Tool = Tool { name: "gofmt", program: "gofmt", check_args: "-l --", fix_args: "-w --" }
+priv const GO_VET: Tool = Tool { name: "go vet", program: "go", check_args: "vet", fix_args: "vet" }
+priv const RUSTFMT: Tool = Tool { name: "rustfmt", program: "rustfmt", check_args: "", fix_args: "" }
+
+/// A tool the repository is set up for and the files it is for. `program` is `.None` when it is not installed.
+priv struct Check { tool: Tool, program: Option<str>, files: Vec<str> }
 
 @derive(Copy, Eq)
 priv enum Language { Python, JavaScript, Go, Rust }
 
-priv fn language_of(path: view str) -> Option<Language> { language_of_extension(std.path.extension_view(path)?) }
-
-priv fn language_of_extension(extension: view str) -> Option<Language> {
-    match extension {
+priv fn language_of(path: view str) -> Option<Language> {
+    match blood_hooks.path.extension(path) {
         "py" | "pyi" => .Some(.Python),
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => .Some(.JavaScript),
         "go" => .Some(.Go),
@@ -23,60 +48,49 @@ priv fn language_of_extension(extension: view str) -> Option<Language> {
     }
 }
 
-priv fn plan_checks(root: str, files: Vec<str>, fix: bool) -> Vec<Check> needs { std.sys.Fs, std.sys.Env } {
-    let python: Vec<str> = []
-    let javascript: Vec<str> = []
-    let go: Vec<str> = []
-    let rust: Vec<str> = []
+priv fn files_in(files: Vec<ChangedFile>, language: Language) -> Vec<str> {
+    let found: Vec<str> = []
     for file in files {
-        match language_of(file) {
-            .Some(.Python) => python.push(file.clone()),
-            .Some(.JavaScript) => javascript.push(file.clone()),
-            .Some(.Go) => go.push(file.clone()),
-            .Some(.Rust) => if has_cargo_manifest(root, file) { rust.push(file.clone()) },
-            .None => {},
-        }
+        if language_of(file.path) == .Some(language) { found.push(file.path.clone()) }
     }
+    found
+}
+
+priv fn plan_checks(root: str, files: Vec<ChangedFile>) -> Vec<Check> needs { std.sys.Fs, std.sys.Env } {
     let checks: Vec<Check> = []
+    let python = files_in(files, .Python)
     if !python.is_empty() && uses_ruff(root) {
-        checks.push(find_check(root, "ruff format", if fix { ["format", "--"] } else { ["format", "--no-cache", "--check", "--"] }, python))
-        checks.push(find_check(root, "ruff check", if fix {
-            ["check", "--fix", "--output-format", "concise", "--"]
-        } else {
-            ["check", "--no-cache", "--no-fix", "--output-format", "concise", "--"]
-        }, python))
+        add_check(mut checks, root, RUFF_FORMAT, python)
+        add_check(mut checks, root, RUFF_CHECK, python)
     }
-    if !javascript.is_empty() { plan_javascript(mut checks, root, javascript, fix) }
-    if !go.is_empty() && is_present(std.path.join(root, "go.mod")) {
-        checks.push(find_check(root, "gofmt", [if fix { "-w" } else { "-l" }, "--"], go))
-        checks.push(find_check(root, "go vet", ["vet"], go_packages(go)))
+    let javascript = files_in(files, .JavaScript)
+    if !javascript.is_empty() { plan_javascript(mut checks, root, javascript) }
+    let go = files_in(files, .Go)
+    if !go.is_empty() && has(root, "go.mod") {
+        add_check(mut checks, root, GOFMT, go)
+        add_check(mut checks, root, GO_VET, go_packages(go))
     }
-    if !rust.is_empty() { checks.push(find_check(root, "rustfmt", [], rust)) }
+    let rust = files_in(files, .Rust)
+    rust.retain() { file => has_cargo_manifest(root, file) }
+    if !rust.is_empty() { add_check(mut checks, root, RUSTFMT, rust) }
     checks
 }
 
 priv fn uses_ruff(root: str) -> bool needs { std.sys.Fs } {
-    is_present(std.path.join(root, "ruff.toml"))
-        || is_present(std.path.join(root, ".ruff.toml"))
-        || file_contains(std.path.join(root, "pyproject.toml"), "[tool.ruff")
+    has(root, "ruff.toml") || has(root, ".ruff.toml") || file_contains(root, "pyproject.toml", "[tool.ruff")
 }
 
-priv fn plan_javascript(mut checks: Vec<Check>, root: str, files: Vec<str>, fix: bool) needs { std.sys.Fs, std.sys.Env } {
-    if is_present(std.path.join(root, "biome.json")) || is_present(std.path.join(root, "biome.jsonc")) {
-        checks.push(find_check(root, "biome", if fix {
-            ["check", "--write", "--diagnostic-level=error", "--"]
-        } else {
-            ["check", "--diagnostic-level=error", "--"]
-        }, files))
+priv fn plan_javascript(mut checks: Vec<Check>, root: str, files: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    if has(root, "biome.json") || has(root, "biome.jsonc") {
+        add_check(mut checks, root, BIOME, files)
         return
     }
     let entries = std.sys.Fs.list(root) ?? []
-    let manifest = std.path.join(root, "package.json")
-    if has_prefix(entries, ".prettierrc") || has_prefix(entries, "prettier.config.") || file_contains(manifest, "\"prettier\"") {
-        checks.push(find_check(root, "prettier", [if fix { "--write" } else { "--check" }, "--ignore-unknown", "--"], files))
+    if has_prefix(entries, ".prettierrc") || has_prefix(entries, "prettier.config.") || file_contains(root, "package.json", "\"prettier\"") {
+        add_check(mut checks, root, PRETTIER, files)
     }
-    if has_prefix(entries, "eslint.config.") || has_prefix(entries, ".eslintrc") || file_contains(manifest, "\"eslintConfig\"") {
-        checks.push(find_check(root, "eslint", if fix { ["--fix", "--quiet", "--"] } else { ["--quiet", "--"] }, files))
+    if has_prefix(entries, "eslint.config.") || has_prefix(entries, ".eslintrc") || file_contains(root, "package.json", "\"eslintConfig\"") {
+        add_check(mut checks, root, ESLINT, files)
     }
 }
 
@@ -87,63 +101,61 @@ priv fn has_prefix(entries: Vec<std.sys.DirEntry>, prefix: str) -> bool {
     false
 }
 
+/// The folders of `files` as `go vet` names them, sorted.
 priv fn go_packages(files: Vec<str>) -> Vec<str> {
     let packages: Vec<str> = []
     for file in files {
-        let package = "./${std.path.parent_view(file) ?? ""}"
-        if !packages.contains(package) { packages.push(package) }
+        let package = "./${blood_hooks.path.parent(file) ?? ""}"
+        if packages.contains(package) { continue }
+        let at: u64 = 0
+        while at < packages.len() && packages[at] < package { at += 1 }
+        packages.insert(at, package) ?? ()
     }
-    packages.sort()
     packages
 }
 
-priv fn find_check(root: str, name: str, move args: Vec<str>, files: Vec<str>) -> Check needs { std.sys.Fs, std.sys.Env } {
-    let program = name.split(" ")[0]
-    let may_be_local = !(program is "go" | "gofmt" | "rustfmt")
-    Check { name: name.clone(), program: find_program(root, program, may_be_local), args, files: files.clone() }
+priv fn add_check(mut checks: Vec<Check>, root: str, tool: Tool, files: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    checks.push(Check { tool: tool.clone(), program: find_program(root, tool.program), files: files.clone() })
 }
 
-priv fn find_program(root: str, name: str, may_be_local: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if may_be_local {
-        let local_dirs: [str; 2] = [".venv/bin", "node_modules/.bin"]
-        for dir in local_dirs {
-            let candidate = std.path.join(std.path.join(root, dir), name)
-            if is_file(candidate) { return .Some(candidate) }
-        }
-    }
-    let search_path = std.sys.Env.var("PATH")?
-    for dir in std.path.split_paths(search_path) {
-        if dir.is_empty() { continue }
-        let candidate = std.path.join(dir, name)
-        if is_file(candidate) { return .Some(candidate) }
+/// A Python or JavaScript tool may be installed in the repository itself.
+priv fn find_program(root: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let may_be_local = !(name is "go" | "gofmt" | "rustfmt")
+    let folders = if may_be_local { "$root/.venv/bin:$root/node_modules/.bin:" } else { "" }
+    folders.push(std.sys.Env.var("PATH") ?? "")
+    let at: u64 = 0
+    while blood_hooks.text.next_part(folders, mut at, ':') is .Some(folder) {
+        let candidate = blood_hooks.path.join(folder, name)
+        if !folder.is_empty() && is_file(candidate) { return .Some(candidate) }
     }
     .None
 }
 
-priv fn run_check(check: Check, program: str, root: str, fix: bool) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    if check.name == "rustfmt" { return format_rust_files(program, root, check.files, fix)? }
-    let command = std.sys.command(program)
-    std.sys.in_dir(mut command, root)
-    for arg in check.args { command.args.push(arg.clone()) }
-    for file in check.files { command.args.push(file.clone()) }
-    let output = try { std.sys.run_bytes(command, 0)? } catch {
-        std.sys.IoError { kind, .. } => fail Problem { message: "${check.name}: $kind" },
+priv fn run_check(check: Check, program: str, root: str, fix: bool) needs { std.sys.Fs, blood_hooks.host.Children } fails { Problem } {
+    let name = check.tool.name
+    if name == RUSTFMT.name { return format_rust_files(program, root, check.files, fix)? }
+    let args = blood_hooks.text.words(if fix { check.tool.fix_args } else { check.tool.check_args })
+    for file in check.files { args.push(file.clone()) }
+    let command = blood_hooks.host.Command { program: program.clone(), args, dir: root.clone() }
+    let finished = try { blood_hooks.host.Children.run(command, [])? } catch { problem => fail unreadable(name, problem) }
+    let shown = combined_output(finished)
+    if finished.exit != .Code(0) {
+        if shown.is_empty() { fail unsuccessful(name, finished.exit) }
+        fail Problem { message: shown }
     }
-    let shown = combined_output(output.stdout, output.stderr)
-    if output.status != .Code(0) {
-        fail Problem { message: if shown.is_empty() { "${check.name} failed (${exit_text(output.status)})" } else { shown } }
-    }
-    if check.name == "gofmt" && !fix && !shown.is_empty() { fail Problem { message: "Needs formatting:\n$shown" } }
+    if name == GOFMT.name && !fix && !shown.is_empty() { fail Problem { message: "Needs formatting:\n$shown" } }
 }
 
-priv fn combined_output(stdout: Vec<u8>, stderr: Vec<u8>) -> str {
-    let shown = std.sys.decode_utf8_lossy(stdout)
-    if !stderr.is_empty() {
+priv fn combined_output(finished: blood_hooks.host.Finished) -> str {
+    let shown = std.text.from_utf8_lossy(finished.stdout)
+    if !finished.stderr.is_empty() {
         if !shown.is_empty() && !shown.ends_with("\n") { shown.push("\n") }
-        shown.push(std.sys.decode_utf8_lossy(stderr))
+        shown.push(std.text.from_utf8_lossy(finished.stderr))
     }
     std.text.trim(shown)
 }
+
+priv fn unsuccessful(action: str, exit: std.sys.Exit) -> Problem { Problem { message: "$action failed (${exit_text(exit)})" } }
 
 priv fn exit_text(exit: std.sys.Exit) -> str {
     match exit {
@@ -166,61 +178,49 @@ priv fn signal_name(number: u8) -> str {
     }
 }
 
-priv fn format_rust_files(rustfmt: str, root: str, files: Vec<str>, fix: bool) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+priv fn format_rust_files(rustfmt: str, root: str, files: Vec<str>, fix: bool) needs { std.sys.Fs, blood_hooks.host.Children } fails { Problem } {
     let problems: Vec<str> = []
     for file in files {
-        try { format_rust_file(rustfmt, root, file, fix)? } catch { Problem { message } => problems.push(message) }
-    }
-    if !problems.is_empty() { fail Problem { message: std.text.join(problems, "\n") } }
-}
-
-priv fn format_rust_file(rustfmt: str, root: str, file: str, fix: bool) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    let path = std.path.join(root, file)
-    try {
-        if !is_plain_file(path) { fail Problem { message: "$file: no longer a regular file" } }
-        let original = std.sys.Fs.read(path)?
-        let formatted = rustfmt_output(rustfmt, root, file, original)?
-        if std.bytes.eq(formatted, original) { return }
-        if formatted.is_empty() {
-            if is_blank(original) { return }
-            fail Problem { message: "$file: rustfmt produced no output" }
+        try { format_rust_file(rustfmt, root, file, fix)? } catch {
+            Problem { message } => problems.push(message),
+            problem => {
+                let Problem { message } = unreadable(file, problem)
+                problems.push(message)
+            },
         }
-        if !fix { fail Problem { message: "$file: rustfmt would reformat this file" } }
-        if !std.bytes.eq(std.sys.Fs.read(path)?, original) { fail Problem { message: "$file: changed during formatting" } }
-        let fd = std.sys.Fs.open(path, .Truncate)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, formatted)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail Problem { message: "$file: $kind" },
-        Problem { message } => fail Problem { message },
     }
+    if !problems.is_empty() { fail Problem { message: blood_hooks.text.join(problems, "\n") } }
 }
 
-priv fn rustfmt_output(rustfmt: str, root: str, file: str, source: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
-    let command = std.sys.command(rustfmt)
+priv fn format_rust_file(rustfmt: str, root: str, file: str, fix: bool) needs { std.sys.Fs, blood_hooks.host.Children } fails { Problem, std.sys.IoError } {
+    let path = blood_hooks.path.join(root, file)
+    if !is_plain_file(path) { fail about(file, "no longer a regular file") }
+    let original = std.sys.Fs.read(path)?
+    let formatted = rustfmt_output(rustfmt, root, file, original)?
+    if std.bytes.eq(formatted, original) { return }
+    if formatted.is_empty() {
+        if is_blank(original) { return }
+        fail about(file, "rustfmt produced no output")
+    }
+    if !fix { fail about(file, "rustfmt would reformat this file") }
+    if !std.bytes.eq(std.sys.Fs.read(path)?, original) { fail about(file, "changed during formatting") }
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, formatted)?
+}
+
+priv fn rustfmt_output(rustfmt: str, root: str, file: str, source: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, blood_hooks.host.Children } fails { Problem, std.sys.IoError } {
+    let args: Vec<str> = []
     if cargo_edition(root, file) is .Some(edition) {
-        command.args.push("--edition")
-        command.args.push(edition)
+        args.push("--edition")
+        args.push(edition)
     }
-    let path = std.path.join(root, file)
-    if std.path.parent_view(path) is .Some(dir) { command.cwd = dir.to_owned() }
-    let child = std.sys.spawn_stdin(command)?
-    let formatted = std.bytes.Bytes.with_capacity(source.len)
-    let complaint = std.bytes.Bytes.new()
-    let sent = try {
-        child.write_all(source)?
-        child.close_stdin()
-        while child.read_some(mut formatted)? > 0 {}
-        while child.read_stderr_some(mut complaint)? > 0 {}
-    }
-    if sent is .Err(problem) {
-        child.abort()
-        fail std.sys.IoError { kind: problem.kind, path: file.clone() }
-    }
-    let status = child.close_exit()?
-    if status == .Code(0) { return formatted }
-    let shown = combined_output(formatted.into_vec(), complaint.into_vec()).replace("<stdin>", file)
-    fail Problem { message: if shown.is_empty() { "$file: rustfmt failed" } else { shown } }
+    let dir = blood_hooks.path.join(root, blood_hooks.path.parent(file) ?? "")
+    let finished = blood_hooks.host.Children.run(blood_hooks.host.Command { program: rustfmt.clone(), args, dir }, source)?
+    if finished.exit == .Code(0) { return finished.stdout }
+    let shown = blood_hooks.text.replace(combined_output(finished), "<stdin>", file)
+    if shown.is_empty() { fail about(file, "rustfmt failed") }
+    fail Problem { message: shown }
 }
 
 priv fn is_blank(bytes: [u8]) -> bool {
@@ -232,49 +232,50 @@ priv fn is_blank(bytes: [u8]) -> bool {
 
 priv fn has_cargo_manifest(root: str, file: str) -> bool needs { std.sys.Fs } {
     for dir in dirs_up_to_root(root, file) {
-        if is_file(std.path.join(dir, "Cargo.toml")) { return true }
+        if is_file(blood_hooks.path.join(dir, "Cargo.toml")) { return true }
     }
     false
 }
 
 priv fn cargo_edition(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
     for dir in dirs_up_to_root(root, file) {
-        if parse_edition(std.sys.Fs.read_text(std.path.join(dir, "Cargo.toml")) ?? "") is .Some(edition) { return .Some(edition) }
+        if parse_edition(read_text_in(dir, "Cargo.toml")) is .Some(edition) { return .Some(edition) }
     }
     .None
 }
 
 priv fn dirs_up_to_root(root: str, file: str) -> Vec<str> {
     let dirs: Vec<str> = []
-    let relative = file.clone()
-    while std.path.parent_view(relative) is .Some(parent) {
-        if parent.is_empty() || parent == "/" || parent == "." { break }
-        let above = parent.to_owned()
-        dirs.push(std.path.join(root, above))
-        relative = above
+    let below = blood_hooks.path.parent(file) ?? ""
+    while !below.is_empty() && below != "/" && below != "." {
+        dirs.push(blood_hooks.path.join(root, below))
+        below = blood_hooks.path.parent(below) ?? ""
     }
     dirs.push(root.clone())
     dirs
 }
 
 priv fn parse_edition(manifest: str) -> Option<str> {
-    for line in manifest.lines() {
-        let code = line.split("#")[0]
-        let equals = code.find("=") ?? code.len()
-        if equals == code.len() || std.text.trim_view(code[0..equals]) != "edition" { continue }
-        let edition = unquoted(code[equals + 1..code.len()])
-        if edition is "2015" | "2018" | "2021" | "2024" { return .Some(edition) }
+    let at: u64 = 0
+    while blood_hooks.text.next_part(manifest, mut at, '\n') is .Some(line) {
+        let within: u64 = 0
+        let code = blood_hooks.text.next_part(line, mut within, '#') ?? ""
+        within = 0
+        let key = blood_hooks.text.next_part(code, mut within, '=') ?? ""
+        if within > code.len() || std.text.trim_view(key) != "edition" { continue }
+        let edition = unquoted(code[within..code.len()])
+        if edition is "2015" | "2018" | "2021" | "2024" { return .Some(edition.to_owned()) }
     }
     .None
 }
 
-priv fn unquoted(value: view str) -> str {
+priv fn unquoted(value: view str) -> view str {
     let bytes: [u8] = value
     let start: u64 = 0
     let end = bytes.len
     while start < end && is_space_or_quote(bytes[start]) { start += 1 }
     while end > start && is_space_or_quote(bytes[end - 1]) { end -= 1 }
-    value[start..end].clone()
+    value[start..end]
 }
 
 priv fn is_space_or_quote(byte: u8) -> bool { byte == '"' || byte == '\'' || std.text.is_ascii_space(byte) }
@@ -288,16 +289,16 @@ priv fn fingerprint(root: str, changes: Changes, plan: Vec<Check>, fix: bool) ->
         seen.push_byte(0)
     }
     for file in changes.files {
-        seen.push_byte(if changes.untracked.contains(file) { 1 } else { 0 })
-        push_identity(mut seen, std.path.join(root, file))?
+        seen.push_byte(if file.untracked { 1 } else { 0 })
+        push_identity(mut seen, blood_hooks.path.join(root, file.path))?
     }
     for check in plan {
-        seen.push_str(check.name)
+        seen.push_str(check.tool.name)
         push_identity(mut seen, check.program?)?
     }
     let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return .None }
     for entry in entries {
-        if configures_tools(entry.name) { push_identity(mut seen, std.path.join(root, entry.name))? }
+        if configures_tools(entry.name) { push_identity(mut seen, blood_hooks.path.join(root, entry.name))? }
     }
     .Some(blood_hooks.host.fnv1a_hex(seen))
 }
@@ -325,7 +326,7 @@ priv fn follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
 }
 
-priv fn is_present(path: str) -> bool needs { std.sys.Fs } { follow(path).is_some() }
+priv fn has(root: str, name: str) -> bool needs { std.sys.Fs } { follow(blood_hooks.path.join(root, name)).is_some() }
 
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if follow(path) is .Some(found) { found.kind is .File } else { false } }
 
@@ -333,4 +334,7 @@ priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn file_contains(path: str, needle: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").contains(needle) }
+/// The text of a file, or nothing when it cannot be read.
+priv fn read_text_in(dir: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(blood_hooks.path.join(dir, name)) ?? "" }
+
+priv fn file_contains(root: str, name: str, needle: str) -> bool needs { std.sys.Fs } { read_text_in(root, name).contains(needle) }

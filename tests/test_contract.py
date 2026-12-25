@@ -132,6 +132,15 @@ class HookContract(unittest.TestCase):
             )
             self.assertEqual(json.loads(result.stdout)["decision"], "deny")
 
+    def test_a_link_with_an_unreadable_target_is_denied(self):
+        folder = os.fsencode(self.base) + b"/hidden-\xff"
+        os.mkdir(folder)
+        Path(os.fsdecode(folder), ".env").write_text("KEY=1")
+        link = self.base / "notes.txt"
+        link.symlink_to(os.fsdecode(folder + b"/.env"))
+        output = self.claude(f"cat {link}")
+        self.assertEqual(output["permissionDecision"], "deny")
+
     def test_malformed_payload_is_denied(self):
         for stdin in ("{", "[]", '{"tool_name": "Bash"} trailing'):
             with self.subTest(stdin=stdin):

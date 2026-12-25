@@ -1,54 +1,44 @@
 namespace blood_hooks.stop
 
 /// The files a launcher says this agent owns. Only `isolated` ones may be rewritten.
-priv struct Scope { owned_files: Set<str>, isolated: bool }
+priv struct Scope { owned_files: Vec<str>, isolated: bool }
+
+priv struct ChangedFile { path: str, untracked: bool }
 
 priv struct Changes {
-    files: Vec<str>,
-    untracked: Set<str>,
+    files: Vec<ChangedFile>,
     deleted: Vec<str>,
     head: Option<str>,
 }
 
-priv fn read_scope(payload: std.json.DocNode) -> Option<Scope> fails { Problem } {
-    let .Some(node) = first_of(payload, "blood_hooks", "agent_hook") else { return .None }
+priv fn read_scope(payload: blood_hooks.json.Node) -> Option<Scope> fails { Problem } {
+    let .Some(node) = payload.first_of(["blood_hooks", "agent_hook"]) else { return .None }
     let .Some(scope) = parse_scope(node) else { fail Problem { message: "Invalid blood_hooks scope" } }
     .Some(scope)
 }
 
-priv fn first_of(node: std.json.DocNode, name: str, older_name: str) -> Option<std.json.DocNode> from { node } {
-    if node.get(name) is .Some(found) { return .Some(found) }
-    node.get(older_name)
+priv fn parse_scope(node: blood_hooks.json.Node) -> Option<Scope> {
+    let fields: [str; 2] = ["owned_files", "isolated"]
+    if !node.has_only(fields) || node.repeats(fields) { return .None }
+    let owned_files = node.get(fields[0])?.as_texts()?
+    let isolated = if node.get(fields[1]) is .Some(value) { value.as_bool()? } else { false }
+    .Some(Scope { owned_files, isolated })
 }
 
-priv fn parse_scope(node: std.json.DocNode) -> Option<Scope> {
-    let owned = node.get("owned_files")?
-    if !owned.is_array() { return .None }
-    let scope = Scope { owned_files: Set.new(), isolated: false }
-    let files = owned.elems()
-    while files.next(owned) is .Some(file) { scope.owned_files.insert(file.as_str()?) }
-    let fields = node.fields()
-    while fields.next(node) is .Some(field) {
-        if field.key_eq("isolated") { scope.isolated = field.value.as_bool()? } else if !field.key_eq("owned_files") { return .None }
+/// What git writes for `arguments`, a list with one space between words, followed by `files`.
+priv fn git_output(root: str, arguments: str, files: Vec<str>, action: str) -> blood_hooks.host.Finished needs { blood_hooks.host.Children } fails { Problem } {
+    let args = blood_hooks.text.words("--no-optional-locks --literal-pathspecs -c core.fsmonitor=false -c core.quotePath=false $arguments")
+    for file in files { args.push(file.clone()) }
+    try { blood_hooks.host.Children.run(blood_hooks.host.Command { program: "git", args, dir: root.clone() }, [])? } catch {
+        problem => fail unreadable(action, problem),
     }
-    .Some(scope)
 }
 
-priv fn git(root: str, args: Vec<str>) -> std.sys.Command {
-    let command = std.sys.command("git")
-    std.sys.in_dir(mut command, root)
-    command.args = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
-    for arg in args { command.args.push(arg.clone()) }
-    command
-}
+priv fn find_changes(payload: blood_hooks.json.Document, root: str, rules: blood_hooks.safety.Rules, scope: Option<Scope>) -> Changes needs { std.sys.Fs, std.sys.Env, blood_hooks.host.Children } fails { Problem } {
+    let status = git_output(root, "status --porcelain=v1 --no-renames -z --untracked-files=all", [], "git status")?
+    if status.exit != .Code(0) { fail unsuccessful("git status", status.exit) }
 
-priv fn find_changes(payload: std.json.Doc, root: str, rules: blood_hooks.safety.Rules, scope: Option<Scope>) -> Changes needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
-    let status = try { std.sys.run_bytes(git(root, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all"]), 0)? } catch {
-        std.sys.IoError { kind, .. } => fail Problem { message: "git status: $kind" },
-    }
-    if status.status != .Code(0) { fail Problem { message: "git status failed (${exit_text(status.status)})" } }
-
-    let changes = Changes { files: [], untracked: Set.new(), deleted: [], head: .None }
+    let changes = Changes { files: [], deleted: [], head: .None }
     let work: Option<SessionWork> = .None
     let work_loaded = false
     let repo: Option<str> = .Some(root.clone())
@@ -59,64 +49,79 @@ priv fn find_changes(payload: std.json.Doc, root: str, rules: blood_hooks.safety
         let end = std.bytes.find_byte(listed, start, listed.len, 0)
         at = end + 1
         if end == start { continue }
-        if end - start < 3 { fail Problem { message: "Invalid git status" } }
-        let file = try { std.text.from_utf8_slice(listed[start + 3..end])? } catch {
-            std.Malformed { .. } => fail Problem { message: "Non-UTF8 path in git status" },
-        }
-        let is_untracked = listed[start] == '?' && listed[start + 1] == '?'
-        if file.starts_with(".claude/") || language_of(file) is .None { continue }
-        if is_untracked && is_dependency_or_build_path(file) { continue }
-        if blood_hooks.safety.protected_path_reason(file, repo, rules).is_some() { continue }
-        if listed[start] == 'D' || listed[start + 1] == 'D' {
-            changes.deleted.push(file)
+        let Change { file, deleted } = parse_change(listed[start..end])?
+        if !is_source(file) || blood_hooks.safety.protected_path_reason(file.path, repo, rules).is_some() { continue }
+        if deleted {
+            changes.deleted.push(file.path.clone())
             continue
         }
-
-        let path = std.path.join(root, file)
-        let found = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { kind, .. } => fail Problem { message: "$file: $kind" } }
+        let path = blood_hooks.path.join(root, file.path)
+        let found = try { std.sys.Fs.stat(path)? } catch { problem => fail unreadable(file.path, problem) }
         if !(found.kind is .File) || (real_path(path) ?? "") != path { continue }
-        if scope is .Some(owned) {
-            if !owned.owned_files.contains(file) { continue }
-        } else {
-            if !work_loaded {
-                work = load_session_work(payload)
-                work_loaded = true
-            }
-            if work is .Some(session) {
-                if !session_changed(session, path, found) { continue }
-            }
+        if scope is .None && !work_loaded {
+            work = load_session_work(payload)
+            work_loaded = true
         }
-        if (if scope is .Some(owned) { owned.isolated } else { false }) && found.nlink != 1 {
-            fail Problem { message: "Refusing to format hard-linked file $file" }
-        }
-        if is_untracked { changes.untracked.insert(file.clone()) }
+        if !is_owned(scope, file.path) || !is_from_session(work, path, found) { continue }
+        if is_isolated(scope) && found.nlink != 1 { fail Problem { message: "Refusing to format hard-linked file ${file.path}" } }
         changes.files.push(file)
     }
     if !changes.files.is_empty() { changes.head = head_commit(root)? }
     changes
 }
 
-priv fn head_commit(root: str) -> Option<str> needs { std.sys.Process } fails { Problem } {
-    let output = try { std.sys.run_bytes(git(root, ["rev-parse", "-q", "--verify", "HEAD"]), 0)? } catch {
-        std.sys.IoError { kind, .. } => fail Problem { message: "$kind" },
+priv struct Change { file: ChangedFile, deleted: bool }
+
+/// One entry of `git status --porcelain -z`: two status letters, a space and a path.
+priv fn parse_change(entry: [u8]) -> Change fails { Problem } {
+    if entry.len < 3 { fail Problem { message: "Invalid git status" } }
+    let path = try { std.text.from_utf8_slice(entry[3..entry.len])? } catch {
+        std.Malformed { .. } => fail Problem { message: "Non-UTF8 path in git status" },
     }
-    match output.status {
-        .Code(0) => .Some(std.text.trim(std.sys.decode_utf8_lossy(output.stdout))),
+    let untracked = entry[0] == '?' && entry[1] == '?'
+    Change { file: ChangedFile { path, untracked }, deleted: entry[0] == 'D' || entry[1] == 'D' }
+}
+
+priv fn is_source(file: ChangedFile) -> bool {
+    language_of(file.path).is_some()
+        && !file.path.starts_with(".claude/")
+        && !(file.untracked && is_dependency_or_build_path(file.path))
+}
+
+priv fn is_owned(scope: Option<Scope>, file: str) -> bool { if scope is .Some(owned) { owned.owned_files.contains(file) } else { true } }
+
+priv fn is_isolated(scope: Option<Scope>) -> bool { if scope is .Some(owned) { owned.isolated } else { false } }
+
+/// Without a readable transcript every changed file counts as the session's.
+priv fn is_from_session(work: Option<SessionWork>, path: str, found: std.sys.Stat) -> bool {
+    if work is .Some(session) { session_changed(session, path, found) } else { true }
+}
+
+priv fn head_commit(root: str) -> Option<str> needs { blood_hooks.host.Children } fails { Problem } {
+    let answer = git_output(root, "rev-parse -q --verify HEAD", [], "git rev-parse")?
+    match answer.exit {
+        .Code(0) => .Some(std.text.trim(std.text.from_utf8_lossy(answer.stdout))),
         .Code(1) => .None,
         _ => fail Problem { message: "Cannot determine HEAD" },
     }
 }
 
+priv fn about(subject: str, message: str) -> Problem { Problem { message: "$subject: $message" } }
+
+priv fn unreadable(subject: str, problem: std.sys.IoError) -> Problem { about(subject, "${problem.kind}") }
+
 /// `path` without symbolic links, or `.None` when nothing stands there.
 priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         let real = std.sys.Fs.resolve(path)?
-        if std.sys.Fs.exists(real)? { .Some(real) } else { .None }
+        let _ = std.sys.Fs.stat(real)?
+        .Some(real)
     } catch { std.sys.IoError { .. } => .None }
 }
 
 priv fn is_dependency_or_build_path(path: str) -> bool {
-    for part in path.split("/") {
+    let at: u64 = 0
+    while blood_hooks.text.next_part(path, mut at, '/') is .Some(part) {
         if part is "node_modules" | ".venv" | "venv" | "site-packages" | "__pycache__" | "vendor" | "target" | "dist" | "build" | ".next" { return true }
     }
     false

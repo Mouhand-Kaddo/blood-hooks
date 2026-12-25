@@ -6,7 +6,7 @@ priv const TRANSCRIPT_CHUNK: u64 = 262_144
 
 /// What an agent's transcript says that session did to files.
 priv struct SessionWork {
-    edited: Set<str>,
+    edited: Vec<str>,
     commands: Vec<ShellCommand>,
 }
 
@@ -17,31 +17,39 @@ priv struct ShellCommand {
     finished_ms: i64,
 }
 
-priv enum PendingCall {
+priv struct PendingCall { id: str, action: Action }
+
+priv enum Action {
     Edit { path: str },
     Shell { text: str, started_ms: i64, background: bool },
 }
 
 /// Returns `.None` when the transcript is missing or in a format this does not know.
-priv fn load_session_work(payload: std.json.Doc) -> Option<SessionWork> needs { std.sys.Fs } {
+priv fn load_session_work(payload: blood_hooks.json.Document) -> Option<SessionWork> needs { std.sys.Fs } {
     let transcript = blood_hooks.context_left.transcript_path(payload)?
-    let work = SessionWork { edited: Set.new(), commands: [] }
+    let work = SessionWork { edited: [], commands: [] }
     let recognised = read_transcript(mut work, transcript)
     if payload.root().get("agent_id") is .None {
-        let session_dir = std.path.with_extension(transcript, "") ?? transcript.clone()
-        for subagent in subagent_transcripts(std.path.join(session_dir, "subagents")) {
+        let session_dir = without_extension(transcript)
+        for subagent in subagent_transcripts(blood_hooks.path.join(session_dir, "subagents")) {
             if read_transcript(mut work, subagent) { recognised = true }
         }
     }
     if !recognised { return .None }
-    let edited: Set<str> = Set.new()
-    for path in work.edited.items_view() { edited.insert(real_path(path) ?? path.clone()) }
-    .Some(SessionWork { edited, commands: work.commands })
+    for path in mut work.edited {
+        if real_path(path) is .Some(real) { path = real }
+    }
+    .Some(work)
+}
+
+priv fn without_extension(path: str) -> str {
+    let extension = blood_hooks.path.extension(path)
+    if extension.is_empty() { path.clone() } else { path[0..path.len() - extension.len() - 1].clone() }
 }
 
 priv fn session_changed(work: SessionWork, path: str, found: std.sys.Stat) -> bool {
     if work.edited.contains(path) { return true }
-    let name = std.path.file_name_view(path) ?? ""
+    let name = blood_hooks.path.file_name(path)
     let written_ms = found.modified.ns / 1_000_000
     let moved_ms = found.changed.ns / 1_000_000
     for command in work.commands {
@@ -58,10 +66,10 @@ priv fn is_short(started_ms: i64, finished_ms: i64) -> bool { finished_ms.satura
 priv fn subagent_transcripts(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = []
     for entry in std.sys.Fs.list(dir) ?? [] {
-        let path = std.path.join(dir, entry.name)
+        let path = blood_hooks.path.join(dir, entry.name)
         if entry.kind is .Dir {
             for nested in subagent_transcripts(path) { found.push(nested.clone()) }
-        } else if std.path.extension_view(path) == .Some("jsonl") {
+        } else if blood_hooks.path.extension(path) == "jsonl" {
             found.push(path)
         }
     }
@@ -70,26 +78,25 @@ priv fn subagent_transcripts(dir: str) -> Vec<str> needs { std.sys.Fs } {
 
 priv struct TranscriptReader {
     recognised: bool,
-    pending: Map<str, PendingCall>,
+    pending: Vec<PendingCall>,
 }
 
 priv fn read_transcript(mut work: SessionWork, path: str) -> bool needs { std.sys.Fs } {
-    let entry = std.json.Doc.new()
-    let reader = TranscriptReader { recognised: false, pending: Map.new() }
+    let reader = TranscriptReader { recognised: false, pending: [] }
     let _ = try {
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let buffer = std.bytes.Bytes.with_capacity(TRANSCRIPT_CHUNK)
         let searched: u64 = 0
         while std.sys.Fs.read_some_max(fd, mut buffer, TRANSCRIPT_CHUNK)? > 0 {
-            let used = read_complete_lines(mut work, mut reader, mut entry, buffer, searched)
+            let used = read_complete_lines(mut work, mut reader, buffer, searched)
             buffer.consume(used)
             searched = buffer.len()
         }
-        read_line(mut work, mut reader, mut entry, buffer)
+        read_line(mut work, mut reader, buffer)
     }
-    for call in reader.pending.values_view() {
-        if call is .Shell { text, started_ms, .. } {
+    for call in reader.pending {
+        if call.action is .Shell { text, started_ms, .. } {
             work.commands.push(ShellCommand { text: text.clone(), started_ms, finished_ms: STILL_RUNNING })
         }
     }
@@ -98,25 +105,23 @@ priv fn read_transcript(mut work: SessionWork, path: str) -> bool needs { std.sy
 
 /// Reads every line that ends in `bytes` and returns how many bytes those lines took.
 /// Bytes before `searched` are known to hold no line end.
-priv fn read_complete_lines(mut work: SessionWork, mut reader: TranscriptReader, mut entry: std.json.Doc, bytes: [u8], searched: u64) -> u64 {
+priv fn read_complete_lines(mut work: SessionWork, mut reader: TranscriptReader, bytes: [u8], searched: u64) -> u64 {
     let start: u64 = 0
     let from = std.num.min(searched, bytes.len)
     while from < bytes.len {
         let end = std.bytes.find_byte(bytes, from, bytes.len, '\n')
         if end >= bytes.len { break }
-        read_line(mut work, mut reader, mut entry, bytes[start..end])
+        read_line(mut work, mut reader, bytes[start..end])
         start = end + 1
         from = start
     }
     start
 }
 
-priv fn read_line(mut work: SessionWork, mut reader: TranscriptReader, mut entry: std.json.Doc, line: [u8]) {
+priv fn read_line(mut work: SessionWork, mut reader: TranscriptReader, line: [u8]) {
     if line.len == 0 || (reader.recognised && !may_change_files(line)) { return }
-    let parsed = try { entry.parse_bytes_into_with(line, .{ surrogates: .Reject })? }
-    if parsed is .Err(_) { return }
-    let fields = entry.root()
-    match text_at(fields, "type") ?? "" {
+    let fields = try { blood_hooks.json.parse(line)? } catch { blood_hooks.json.Malformed { .. } => return }
+    match fields.text_at("type") ?? "" {
         "assistant" | "user" => {
             reader.recognised = true
             read_claude_entry(mut work, mut reader.pending, fields)
@@ -138,21 +143,22 @@ priv fn may_change_files(line: [u8]) -> bool {
     false
 }
 
-priv fn read_claude_entry(mut work: SessionWork, mut pending: Map<str, PendingCall>, entry: std.json.DocNode) {
-    let .Some(at_ms) = utc_millis(text_at(entry, "timestamp") ?? "") else { return }
+priv fn read_claude_entry(mut work: SessionWork, mut pending: Vec<PendingCall>, entry: blood_hooks.json.Node) {
+    let .Some(at_ms) = utc_millis(entry.text_at("timestamp") ?? "") else { return }
     let .Some(message) = entry.get("message") else { return }
     let .Some(content) = message.get("content") else { return }
-    let blocks = content.elems()
+    let blocks = content.items()
     while blocks.next(content) is .Some(block) {
-        if text_at(block, "id") is .Some(id) {
-            if claude_call(block, at_ms) is .Some(call) {
-                pending.insert(id, call)
+        if block.text_at("id") is .Some(id) {
+            if claude_call(block, at_ms) is .Some(action) {
+                let _ = take_call(mut pending, id)
+                pending.push(PendingCall { id, action })
                 continue
             }
         }
-        let .Some(id) = text_at(block, "tool_use_id") else { continue }
-        match pending.remove(id) {
-            .Some(.Edit { path }) => if !is_true(block, "is_error") { work.edited.insert(path) },
+        let .Some(id) = block.text_at("tool_use_id") else { continue }
+        match take_call(mut pending, id) {
+            .Some(.Edit { path }) => if !block.is_true_at("is_error") { add_edited(mut work, path) },
             .Some(.Shell { text, started_ms, background }) => {
                 let finished_ms = if background { STILL_RUNNING } else { at_ms }
                 push_command(mut work, text, started_ms, finished_ms)
@@ -162,48 +168,53 @@ priv fn read_claude_entry(mut work: SessionWork, mut pending: Map<str, PendingCa
     }
 }
 
+priv fn take_call(mut pending: Vec<PendingCall>, id: str) -> Option<Action> {
+    for i in 0..pending.len() {
+        if pending[i].id == id { return try { .Some(pending.swap_remove(i)?.action) } catch { std.NotFound {} => .None } }
+    }
+    .None
+}
+
+priv fn add_edited(mut work: SessionWork, move path: str) {
+    if !work.edited.contains(path) { work.edited.push(path) }
+}
+
 priv fn push_command(mut work: SessionWork, text: str, started_ms: i64, finished_ms: i64) {
     work.commands.push(ShellCommand { text: if is_short(started_ms, finished_ms) { "" } else { text.clone() }, started_ms, finished_ms })
 }
 
-priv fn claude_call(block: std.json.DocNode, started_ms: i64) -> Option<PendingCall> {
-    if text_at(block, "type")? != "tool_use" { return .None }
-    let name = text_at(block, "name")
+priv fn claude_call(block: blood_hooks.json.Node, started_ms: i64) -> Option<Action> {
+    if block.text_at("type")? != "tool_use" { return .None }
+    let name = block.text_at("name")
     let input = block.get("input")?
     if name? is "Edit" | "Write" | "MultiEdit" | "NotebookEdit" {
-        return .Some(.Edit { path: text_at(input, "file_path") ?? text_at(input, "notebook_path")? })
+        return .Some(.Edit { path: input.text_at("file_path") ?? input.text_at("notebook_path")? })
     }
-    .Some(.Shell { text: text_at(input, "command")?, started_ms, background: is_true(input, "run_in_background") })
+    .Some(.Shell { text: input.text_at("command")?, started_ms, background: input.is_true_at("run_in_background") })
 }
 
-priv fn read_codex_event(mut work: SessionWork, event: std.json.DocNode) {
+priv fn read_codex_event(mut work: SessionWork, event: blood_hooks.json.Node) {
     let .Some(item) = event.get("item") else { return }
-    match text_at(item, "type") ?? "" {
+    match item.text_at("type") ?? "" {
         "FileChange" => {
-            if text_at(item, "status") != .Some("completed") { return }
+            if item.text_at("status") != .Some("completed") { return }
             let .Some(changes) = item.get("changes") else { return }
-            let fields = changes.fields()
-            while fields.next(changes) is .Some(change) {
-                work.edited.insert(text_at(change.value, "move_path") ?? change.key_str())
+            let members = changes.members()
+            while members.next(changes) is .Some(change) {
+                add_edited(mut work, change.value.text_at("move_path") ?? change.key.as_str() ?? "")
             }
         },
         "CommandExecution" => {
             let .Some(started_ms) = integer_at(event, "started_at_ms") else { return }
             let .Some(finished_ms) = integer_at(event, "completed_at_ms") else { return }
             let .Some(command) = item.get("command") else { return }
-            push_command(mut work, std.json.encode(command.to_value()), started_ms, finished_ms)
+            push_command(mut work, command.to_compact(), started_ms, finished_ms)
         },
         _ => {},
     }
 }
 
-priv fn text_at(node: std.json.DocNode, key: str) -> Option<str> { node.get(key)?.as_str() }
-
-priv fn integer_at(node: std.json.DocNode, key: str) -> Option<i64> { node.get(key)?.as_i64() }
-
-priv fn is_true(node: std.json.DocNode, key: str) -> bool {
-    if node.get(key) is .Some(value) { value.as_bool() == .Some(true) } else { false }
-}
+priv fn integer_at(node: blood_hooks.json.Node, key: str) -> Option<i64> { node.get(key)?.as_i64() }
 
 /// Unix milliseconds of an RFC 3339 time that ends in `Z`.
 priv fn utc_millis(timestamp: str) -> Option<i64> {

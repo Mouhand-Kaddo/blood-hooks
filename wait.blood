@@ -15,9 +15,8 @@ pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decisio
 }
 
 priv fn runs_in_background(tool_input: str) -> bool {
-    let input = std.json.Doc.parse(tool_input) ?? std.json.Doc.new()
-    let .Some(flag) = input.root().get("run_in_background") else { return false }
-    flag.as_bool() ?? false
+    let input = blood_hooks.json.Document.parse(tool_input) ?? blood_hooks.json.Document.new()
+    input.root().is_true_at("run_in_background")
 }
 
 priv struct Sleep { priv spelled: str, priv seconds: f64 }
@@ -57,6 +56,6 @@ priv fn duration_seconds(duration: str) -> Option<f64> {
         _ => .None,
     }
     let digits = if unit is .Some(_) { bytes.len() - 1 } else { bytes.len() }
-    let number = try { std.num.parse_f64(duration[0..digits])? } catch { std.Malformed { .. } => return .None }
+    let number = blood_hooks.decimal.parse_f64(bytes[0..digits])?
     if number.is_finite() { .Some(number * (unit ?? 1.0)) } else { .None }
 }

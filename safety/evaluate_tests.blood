@@ -442,7 +442,7 @@ test "patches are judged by the files and lines they add" {
             ("--- a/notes.txt\n+++ b/notes.txt\n@@ -1,1 +1,2 @@\n hello\n+++ .env\n", false),
         ]
         for (patch, is_denied) in cases {
-            let payload = std.json.Doc.parse("{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":${std.json.encode(patch)}}}")?
+            let payload = blood_hooks.json.Document.parse("{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":${std.json.encode(patch)}}}")?
             let event = blood_hooks.event.normalize(.Some(.Codex), "PreToolUse", payload)
             assert (evaluate(event, Rules {}) is .Deny { .. }) == is_denied
         }

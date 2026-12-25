@@ -1,0 +1,47 @@
+namespace blood_hooks.text
+
+/// The next part of `text` between separators, or `.None` after the last. An empty `text` has one empty part.
+pub fn next_part(text: view str, mut at: u64, separator: u8) -> Option<view str> from { text } {
+    let bytes: [u8] = text
+    if at > bytes.len { return .None }
+    let start = at
+    let end = std.bytes.find_byte(bytes, start, bytes.len, separator)
+    at = end + 1
+    .Some(text[start..end])
+}
+
+/// The parts of a list written in the source with one space between words.
+pub fn words(list: view str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while next_part(list, mut at, ' ') is .Some(word) { found.push(word.to_owned()) }
+    found
+}
+
+pub fn join(parts: [str], separator: view str) -> str {
+    let joined = ""
+    for i in 0..parts.len {
+        if i > 0 { joined.push(separator) }
+        joined.push(parts[i])
+    }
+    joined
+}
+
+pub fn replace(text: view str, wanted: view str, replacement: view str) -> str {
+    let bytes: [u8] = text
+    let replaced = ""
+    let at: u64 = 0
+    while !wanted.is_empty() && at < bytes.len {
+        let found = std.bytes.find(bytes, at, bytes.len, wanted)
+        if found == bytes.len { break }
+        replaced.push(text[at..found])
+        replaced.push(replacement)
+        at = found + wanted.len()
+    }
+    replaced.push(text[at..bytes.len])
+    replaced
+}
+
+/// One text out of many short ones. Smaller in the program than a string literal with that many values in it.
+@inline(never)
+pub fn concat(parts: [str]) -> str { join(parts, "") }

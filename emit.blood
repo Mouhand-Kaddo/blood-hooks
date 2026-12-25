@@ -7,95 +7,93 @@ pub fn emit(event: Event, decision: Decision, ask_allows: bool) -> u8 needs { st
     match event.agent {
         .Claude => emit_claude(event, decision),
         .Codex => emit_codex(decision, ask_allows),
-        .Antigravity => match decision {
-            .Allow => print_fields([("decision", "allow")]),
-            .Deny { reason } => print_fields([("decision", "deny"), ("reason", reason.clone())]),
-            .Ask { reason } => print_fields([("decision", "ask"), ("reason", reason.clone())]),
-            .Rewrite { command } => {
-                let out = std.bytes.Bytes.new()
-                out.push_str("{\"decision\":\"allow\",\"overwrite\":{\"CommandLine\":")
-                std.json.push_str(mut out, command)
-                out.push_str("}}\n")
-                print(out)
-            }
-        },
-        .OpenCode | .Pi => match decision {
-            .Allow => print_fields([("decision", "allow")]),
-            .Ask { .. } if ask_allows => print_fields([("decision", "allow")]),
-            .Deny { reason } => print_fields([("decision", "deny"), ("reason", reason.clone())]),
-            .Ask { reason } => print_fields([("decision", "ask"), ("reason", reason.clone())]),
-            .Rewrite { command } => print_fields([("command", command.clone()), ("decision", "rewrite")]),
-        },
+        .Antigravity => emit_plain(decision, false, true),
+        .OpenCode | .Pi => emit_plain(decision, ask_allows, false),
     }
 }
 
 priv fn emit_claude(event: Event, decision: Decision) -> u8 needs { std.sys.Stdio } {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",")
+    if decision is .Allow { return 0 }
+    let answer = blood_hooks.json.Writer.new()
+    answer.begin_object()
+    answer.key("hookSpecificOutput")
+    answer.begin_object()
+    answer.field("hookEventName", "PreToolUse")
     match decision {
-        .Allow => return 0,
-        .Deny { reason } => push_permission(mut out, "deny", reason),
-        .Ask { reason } => push_permission(mut out, "ask", reason),
+        .Allow => {}
+        .Deny { reason } => {
+            answer.field("permissionDecision", "deny")
+            answer.field("permissionDecisionReason", reason)
+        }
+        .Ask { reason } => {
+            answer.field("permissionDecision", "ask")
+            answer.field("permissionDecisionReason", reason)
+        }
         .Rewrite { command } => {
-            out.push_str("\"updatedInput\":")
-            push_updated_input(mut out, event.tool_input, command)
+            answer.key("updatedInput")
+            write_updated_input(mut answer, event.tool_input, command)
         }
     }
-    out.push_str("}}\n")
-    print(out)
+    answer.end_object()
+    print(move answer)
 }
 
-priv fn push_permission(mut out: std.bytes.Bytes, permission: str, reason: str) {
-    out.push_str("\"permissionDecision\":")
-    std.json.push_str(mut out, permission)
-    out.push_str(",\"permissionDecisionReason\":")
-    std.json.push_str(mut out, reason)
-}
-
-priv fn push_updated_input(mut out: std.bytes.Bytes, tool_input: str, command: str) {
-    out.push_str("{\"command\":")
-    std.json.push_str(mut out, command)
-    let input = std.json.Doc.parse(tool_input) ?? std.json.Doc.new()
-    let root = input.root()
-    let fields = root.fields()
-    while fields.next(root) is .Some(field) {
-        if field.key_eq("command") { continue }
-        out.push_str(",")
-        std.json.push_str_bytes(mut out, field.key())
-        out.push_str(":")
-        out.push_bytes(field.value.raw_bytes())
+priv fn write_updated_input(mut answer: blood_hooks.json.Writer, tool_input: str, command: str) {
+    answer.begin_object()
+    answer.field("command", command)
+    let input = blood_hooks.json.Document.parse(tool_input) ?? blood_hooks.json.Document.new()
+    let members = input.root().members()
+    while members.next(input.root()) is .Some(member) {
+        if member.key.is_text("command") { continue }
+        answer.raw_key(member.key)
+        answer.raw(member.value.raw_bytes())
     }
-    out.push_str("}")
+    answer.end_object()
+}
+
+priv fn emit_plain(decision: Decision, ask_allows: bool, overwrites: bool) -> u8 needs { std.sys.Stdio } {
+    let answer = blood_hooks.json.Writer.new()
+    answer.begin_object()
+    match decision {
+        .Allow => answer.field("decision", "allow"),
+        .Ask { .. } if ask_allows => answer.field("decision", "allow"),
+        .Deny { reason } => {
+            answer.field("decision", "deny")
+            answer.field("reason", reason)
+        }
+        .Ask { reason } => {
+            answer.field("decision", "ask")
+            answer.field("reason", reason)
+        }
+        .Rewrite { command } if overwrites => {
+            answer.field("decision", "allow")
+            answer.key("overwrite")
+            answer.begin_object()
+            answer.field("CommandLine", command)
+            answer.end_object()
+        }
+        .Rewrite { command } => {
+            answer.field("command", command)
+            answer.field("decision", "rewrite")
+        }
+    }
+    print(move answer)
 }
 
 priv fn emit_codex(decision: Decision, ask_allows: bool) -> u8 needs { std.sys.Stdio } {
     match decision {
-        .Allow => 0,
-        .Ask { .. } if ask_allows => 0,
-        .Deny { reason } | .Ask { reason } => {
-            std.sys.Stdio.eprintln("blood-hooks blocked: $reason")
-            BLOCKED
-        }
-        .Rewrite { command } => {
-            std.sys.Stdio.eprintln("blood-hooks blocked self-matching pkill/pgrep -f pattern. Re-run with bracketed pattern: $command")
-            BLOCKED
-        }
+        .Allow => return 0,
+        .Ask { .. } if ask_allows => return 0,
+        .Deny { reason } | .Ask { reason } => std.sys.Stdio.eprintln("blood-hooks blocked: $reason"),
+        .Rewrite { command } => std.sys.Stdio.eprintln("blood-hooks blocked self-matching pkill/pgrep -f pattern. Re-run with bracketed pattern: $command"),
     }
+    BLOCKED
 }
 
-priv fn print_fields(fields: [(str, str)]) -> u8 needs { std.sys.Stdio } {
-    let out = std.bytes.Bytes.new()
-    for i in 0..fields.len() {
-        out.push_str(if i == 0 { "{" } else { "," })
-        std.json.push_str(mut out, fields[i].0)
-        out.push_str(":")
-        std.json.push_str(mut out, fields[i].1)
-    }
-    out.push_str("}\n")
-    print(out)
-}
-
-/// An answer the agent never got must not let the call through.
-priv fn print(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out_no_sigpipe(out)?; 0 } catch { std.sys.IoError { .. } => BLOCKED }
+/// Closes the outermost object and prints it. An answer the agent never got must not let the call through.
+priv fn print(move answer: blood_hooks.json.Writer) -> u8 needs { std.sys.Stdio } {
+    answer.end_object()
+    let line = answer.finish()
+    line.push("\n")
+    try { std.sys.Stdio.write_out_no_sigpipe(line)?; 0 } catch { std.sys.IoError { .. } => BLOCKED }
 }

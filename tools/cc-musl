@@ -7,11 +7,12 @@ for argument in "$@"; do
     esac
 done
 
-musl="$(dirname "$(readlink -f "$0")")/../.toolchain/musl/usr/lib/musl/lib"
+tools="$(dirname "$(readlink -f "$0")")"
+musl="$tools/../.toolchain/musl/usr/lib/musl/lib"
 runtime="$(clang -print-libgcc-file-name)"
 [ -f "$runtime" ] || runtime="$(gcc -print-libgcc-file-name)"
 
 exec clang -static -nostdlib -nostartfiles "-L$musl" \
-    "$musl/crt1.o" "$musl/crti.o" "$@" \
+    "$musl/crt1.o" "$musl/crti.o" "$@" -Os "$tools/startup.c" -Wl,--wrap=open \
     -Wl,--start-group -lc "$runtime" -Wl,--end-group "$musl/crtn.o" \
-    -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,norelro
+    -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,norelro -Wl,-z,noseparate-code

@@ -9,10 +9,10 @@ priv fn refusal(text: str) -> str {
 
 test "a report keeps multiline fields" {
     let report = parse_report("title: Flaky login test\nhappened: Failed twice\n  then: passed\nreproduce:\nrun `make test`\n\nrepeat\ncost: 10 minutes\n")?
-    assert report.title == "Flaky login test"
-    assert report.happened == "Failed twice\n  then: passed"
-    assert report.reproduce == "run `make test`\n\nrepeat"
-    assert report.cost == "10 minutes"
+    assert report[0] == "Flaky login test"
+    assert report[1] == "Failed twice\n  then: passed"
+    assert report[2] == "run `make test`\n\nrepeat"
+    assert report[3] == "10 minutes"
 }
 
 test "a refused report names what is wrong" {
@@ -24,7 +24,7 @@ test "a refused report names what is wrong" {
 }
 
 test "reads an issue file the Rust version wrote" {
-    let issue = std.json.decode<Issue>("""
+    let .Some(issue) = parse_issue("""
 {
   "id": 7,
   "title": "Stale \\"docs\\" — é",
@@ -37,9 +37,9 @@ test "reads an issue file the Rust version wrote" {
   "closed_at": 1798177719,
   "close_note": "pinned"
 }
-""")?
-    assert issue.title == "Stale \"docs\" — é"
-    assert issue.happened == "a\nb"
+""") else { assert false; return }
+    assert issue.report[0] == "Stale \"docs\" — é"
+    assert issue.report[1] == "a\nb"
     assert issue.commit.is_none()
     assert summary(issue, 1798177718 + 7200) == "#7  2h  shop  Stale \"docs\" — é [closed]"
 }
@@ -59,4 +59,25 @@ test "age uses one unit" {
     assert age(0, 3600) == "1h"
     assert age(0, 90_000) == "1d"
     assert age(10, 0) == "0m"
+}
+
+test "an issue file is written as the Rust version writes it and reads back" {
+    let text = """
+{
+  "id": 1,
+  "title": "t \\"q\\"",
+  "happened": "a\\nb",
+  "reproduce": "c",
+  "cost": "d",
+  "repo": "/r",
+  "commit": "abc1234",
+  "created_at": 5,
+  "closed_at": null,
+  "close_note": null
+}
+"""
+    let .Some(issue) = parse_issue(text) else { assert false; return }
+    assert format_issue(issue) == std.text.trim(text)
+    let broken: Vec<str> = ["{}", "[]", "", text.replace("\"id\": 1", "\"id\": -1"), text.replace("\"d\"", "null"), text.replace("null,", "7, \"cost\": \"d\","), text.replace("\"abc1234\"", "7")]
+    for file in broken { assert parse_issue(file).is_none() }
 }

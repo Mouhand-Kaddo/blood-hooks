@@ -1,0 +1,89 @@
+namespace blood_hooks.decimal
+
+/// `significand` times ten to the `exponent`. Digits that do not fit in the significand are dropped, as `serde_json` does.
+@derive(Copy, Eq, Show)
+pub struct Decimal { pub significand: u64, pub exponent: i64 }
+
+priv const LARGEST_EXPONENT: i64 = 2147483647
+priv const EXACT_POWER: i64 = 22
+
+/// Reads an unsigned number at `at` and moves past it. With `bare_point` it also takes `5.` and `.5`.
+pub fn scan(text: [u8], mut at: u64, bare_point: bool) -> Option<Decimal> {
+    let number = Decimal { significand: 0, exponent: 0 }
+    let digits = take_digits(text, mut at, mut number, 0)
+    if byte_at(text, at) == '.' && (digits > 0 || bare_point) {
+        at += 1
+        let decimals = take_digits(text, mut at, mut number, -1)
+        if decimals == 0 && !bare_point { return .None }
+        digits += decimals
+    }
+    if digits == 0 { return .None }
+    if byte_at(text, at) | 0x20 == 'e' {
+        at += 1
+        let sign = byte_at(text, at)
+        if sign == '-' || sign == '+' { at += 1 }
+        if !is_digit(byte_at(text, at)) { return .None }
+        let power: i64 = 0
+        while is_digit(byte_at(text, at)) {
+            power = std.num.min(power * 10 + (text[at] - '0').to_i64(), LARGEST_EXPONENT)
+            at += 1
+        }
+        number.exponent += if sign == '-' { -power } else { power }
+    }
+    .Some(number)
+}
+
+/// Takes digits worth `step` powers of ten each and returns how many there were.
+priv fn take_digits(text: [u8], mut at: u64, mut number: Decimal, step: i64) -> u64 {
+    let start = at
+    let full = false
+    while is_digit(byte_at(text, at)) {
+        let digit = (text[at] - '0').to_u64()
+        full = full || number.significand > (std.u64.MAX - digit) / 10
+        if !full { number.significand = number.significand * 10 + digit }
+        number.exponent += if full { step + 1 } else { step }
+        at += 1
+    }
+    at - start
+}
+
+pub fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// The byte at `at`, or zero past the end.
+pub fn byte_at(text: [u8], at: u64) -> u8 { if at < text.len { text[at] } else { 0 } }
+
+/// The significands past which a number with an exponent of 289 to 308 is no longer a finite `f64`.
+priv const LARGEST_SIGNIFICANDS: [u64; 20] = [
+    17976931348623156224, 1797693134862315648, 179769313486231599, 17976931348623157, 1797693134862315,
+    179769313486231, 17976931348623, 1797693134862, 179769313486, 17976931348,
+    1797693134, 179769313, 17976931, 1797693, 179769,
+    17976, 1797, 179, 17, 1,
+]
+
+pub fn Decimal.is_finite(number: Decimal) -> bool {
+    if number.significand == 0 || number.exponent < 289 { return true }
+    number.exponent <= 308 && number.significand <= LARGEST_SIGNIFICANDS[(number.exponent - 289).to_u64()]
+}
+
+/// The nearest `f64`, exact for up to 15 digits and exponents to 22.
+pub fn Decimal.to_f64(number: Decimal) -> f64 {
+    let value = number.significand.to_f64()
+    let exponent = number.exponent
+    while exponent != 0 && value != 0.0 && value.is_finite() {
+        let power = std.num.clamp(exponent, -EXACT_POWER, EXACT_POWER)
+        let scale: f64 = 1.0
+        for _ in 0..std.num.max(power, -power).to_u64() { scale *= 10.0 }
+        value = if power < 0 { value / scale } else { value * scale }
+        exponent -= power
+    }
+    value
+}
+
+/// Reads the whole of `text` the way Rust's `str::parse::<f64>` does, except for infinities and NaN.
+pub fn parse_f64(text: [u8]) -> Option<f64> {
+    let sign = byte_at(text, 0)
+    let at: u64 = if sign == '-' || sign == '+' { 1 } else { 0 }
+    let value = scan(text, mut at, true)?.to_f64()
+    if at != text.len { return .None }
+    .Some(if sign == '-' { -value } else { value })
+}

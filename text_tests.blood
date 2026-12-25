@@ -1,0 +1,27 @@
+namespace blood_hooks.text
+
+test "parts keep empty ones and stop after the last" {
+    let at: u64 = 0
+    assert next_part("a::b:", mut at, ':') == .Some("a")
+    assert next_part("a::b:", mut at, ':') == .Some("")
+    assert next_part("a::b:", mut at, ':') == .Some("b")
+    assert next_part("a::b:", mut at, ':') == .Some("")
+    assert next_part("a::b:", mut at, ':') == .None
+    let empty: u64 = 0
+    assert next_part("", mut empty, ':') == .Some("")
+    assert next_part("", mut empty, ':') == .None
+}
+
+test "words and joined parts" {
+    assert join(words("check --fix --"), "|") == "check|--fix|--"
+    assert join([], "|") == ""
+    assert join(["a"], "|") == "a"
+}
+
+test "replaces every occurrence" {
+    assert replace("<stdin>:1 <stdin>", "<stdin>", "é.rs") == "é.rs:1 é.rs"
+    assert replace("aaa", "aa", "b") == "ba"
+    assert replace("none", "x", "y") == "none"
+    assert replace("", "x", "y") == ""
+    assert replace("ab", "", "y") == "ab"
+}

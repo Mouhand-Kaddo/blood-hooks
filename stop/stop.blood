@@ -37,12 +37,12 @@ priv fn record_check(mut report: Report, name: str, started: u64, result: Result
 
 priv fn micros_since(started: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(started) / 1000 }
 
-pub fn run(explicit: Option<blood_hooks.event.Agent>, rules: blood_hooks.safety.Rules) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } {
+pub fn run(explicit: Option<blood_hooks.event.Agent>, rules: blood_hooks.safety.Rules) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner, blood_hooks.host.Children } {
     let started = std.sys.Clock.now()
     let report = Report {}
     let received = try { blood_hooks.event.read_payload()? }
     let readable = received.is_ok()
-    let payload = received.ok() ?? std.json.Doc.new()
+    let payload = received.ok() ?? blood_hooks.json.Document.new()
     let agent = blood_hooks.event.detect_agent(explicit, payload)
     let checked = try {
         if !readable { fail Problem { message: "Malformed Stop payload" } }
@@ -62,39 +62,52 @@ pub fn run(explicit: Option<blood_hooks.event.Agent>, rules: blood_hooks.safety.
     answer(agent, if report.issues.is_empty() { .None } else { .Some(block_reason(report.issues)) })
 }
 
-priv fn audit_line(payload: std.json.Doc, agent: blood_hooks.event.Agent, outcome: Outcome, report: Report, duration_us: u64) -> str needs { std.sys.Clock } {
+priv fn audit_line(payload: blood_hooks.json.Document, agent: blood_hooks.event.Agent, outcome: Outcome, report: Report, duration_us: u64) -> str needs { std.sys.Clock } {
     let input = payload.root()
-    let line = std.json.Writer.new()
-    line.object() { mut line =>
-        line.field_str("agent", blood_hooks.event.Agent.label(agent))
-        line.field_array("checks") { mut line =>
-            for check in report.checks {
-                line.object() { mut line =>
-                    line.field_u64("duration_us", check.duration_us)
-                    line.field_str("name", check.name)
-                    line.field_bool("passed", check.passed)
-                }
-            }
-        }
-        line.field_u64("duration_us", duration_us)
-        line.field_str("event", "Stop")
-        line.field_u64("files", report.files)
-        line.field_bool("fix", report.fix)
-        line.field_str("outcome", outcome_label(outcome))
-        line.field("session", session_name(input))
-        line.field_u64("ts", (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
-        line.field("worker", text_at(input, "agent_id"))
+    let line = blood_hooks.json.Writer.new()
+    line.begin_object()
+    line.key("agent")
+    line.text(blood_hooks.event.Agent.label(agent))
+    line.key("checks")
+    line.begin_array()
+    for check in report.checks {
+        line.begin_object()
+        line.key("duration_us")
+        line.number(check.duration_us)
+        line.key("name")
+        line.text(check.name)
+        line.key("passed")
+        line.flag(check.passed)
+        line.end_object()
     }
+    line.end_array()
+    line.key("duration_us")
+    line.number(duration_us)
+    line.key("event")
+    line.text("Stop")
+    line.key("files")
+    line.number(report.files)
+    line.key("fix")
+    line.flag(report.fix)
+    line.key("outcome")
+    line.text(outcome_label(outcome))
+    line.key("session")
+    line.optional_text(session_name(input))
+    line.key("ts")
+    line.number((std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    line.key("worker")
+    line.optional_text(input.text_at("agent_id"))
+    line.end_object()
     line.finish()
 }
 
-priv fn session_name(payload: std.json.DocNode) -> Option<str> { session_node(payload)?.as_str() }
+priv fn session_name(payload: blood_hooks.json.Node) -> Option<str> { payload.first_of(SESSION_KEYS)?.as_str() }
 
 priv const SHOWN_LINES: u64 = 80
 priv const SHOWN_CHARACTERS: u64 = 6000
 
 priv fn block_reason(issues: Vec<str>) -> str {
-    let body = std.text.join(issues, "\n")
+    let body = blood_hooks.text.join(issues, "\n")
     let shown = excerpt(body)
     let cut = if shown.len() < body.len() { "\n…" } else { "" }
     "Stop-hook check: fix issues caused by your changes. Leave unrelated work alone. Justify any new suppressions.\n\n$shown$cut"
@@ -129,11 +142,17 @@ priv fn answer(agent: blood_hooks.event.Agent, blocked: Option<str>) -> u8 needs
         (.Claude | .Codex, .None) => return 0,
         (.OpenCode | .Pi, .None) => "allow",
     }
-    let line = std.json.Writer.new()
-    line.object() { mut line =>
-        if !decision.is_empty() { line.field_str("decision", decision) }
-        if blocked is .Some(reason) { line.field_str("reason", reason) }
+    let line = blood_hooks.json.Writer.new()
+    line.begin_object()
+    if !decision.is_empty() {
+        line.key("decision")
+        line.text(decision)
     }
+    if blocked is .Some(reason) {
+        line.key("reason")
+        line.text(reason)
+    }
+    line.end_object()
     let text = line.finish()
     text.push("\n")
     try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
@@ -141,72 +160,68 @@ priv fn answer(agent: blood_hooks.event.Agent, blocked: Option<str>) -> u8 needs
 }
 
 /// Hides a report the agent already had its say on, until the report changes.
-priv fn settle(payload: std.json.Doc, agent: blood_hooks.event.Agent, outcome: Outcome, mut report: Report) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } {
+priv fn settle(payload: blood_hooks.json.Document, agent: blood_hooks.event.Agent, outcome: Outcome, mut report: Report) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } {
     let cache = blood_hooks.host.cache_dir()
-    let dir = std.path.join(cache, "stop")
+    let dir = blood_hooks.path.join(cache, "stop")
     let key = blood_hooks.host.fnv1a_hex(session_identity(payload, agent))
-    let sent = std.path.join(dir, "$key.sent")
-    let answered = std.path.join(dir, "$key.answered")
+    let sent = blood_hooks.path.join(dir, "$key.sent")
+    let answered = blood_hooks.path.join(dir, "$key.answered")
     match outcome {
-        .Recursion => {
-            let _ = try { std.sys.Fs.rename(sent, answered)? }
-            outcome
-        },
+        .Recursion => std.sys.Fs.rename(sent, answered) ?? (),
         .Failed => {
-            let digest = blood_hooks.host.fnv1a_hex(std.text.join(report.issues, "\n"))
+            let digest = blood_hooks.host.fnv1a_hex(blood_hooks.text.join(report.issues, "\n"))
             if holds(answered, digest) {
                 report.issues.clear()
                 return .Answered
             }
             if blood_hooks.host.ensure_private_dir(cache) { let _ = blood_hooks.host.write_private_file(dir, sent, digest) }
-            outcome
         },
         .Passed | .Cached | .Unavailable | .NoFiles => {
-            let _ = try { std.sys.Fs.remove(sent)? }
-            let _ = try { std.sys.Fs.remove(answered)? }
-            outcome
+            std.sys.Fs.remove(sent) ?? ()
+            std.sys.Fs.remove(answered) ?? ()
         },
-        .Termination | .OutsideRepo | .Untrusted | .Answered | .Error => outcome,
+        .Termination | .OutsideRepo | .Untrusted | .Answered | .Error => {},
     }
+    outcome
 }
 
 priv fn holds(path: str, text: str) -> bool needs { std.sys.Fs, blood_hooks.host.Owner } {
     blood_hooks.host.is_private_file(path) && (std.sys.Fs.read_text(path) ?? "") == text
 }
 
-priv fn session_node(payload: std.json.DocNode) -> Option<std.json.DocNode> from { payload } { first_of(payload, "session_id", "conversationId") }
+priv const SESSION_KEYS: [str; 2] = ["session_id", "conversationId"]
 
-priv fn session_identity(payload: std.json.Doc, agent: blood_hooks.event.Agent) -> std.bytes.Bytes {
+priv fn session_identity(payload: blood_hooks.json.Document, agent: blood_hooks.event.Agent) -> std.bytes.Bytes {
     let identity = std.bytes.Bytes.new()
     identity.push_str(blood_hooks.event.Agent.label(agent))
     identity.push_byte(':')
     let input = payload.root()
-    if session_node(input) is .Some(id) { identity.push_bytes(id.raw_bytes()) }
+    if input.first_of(SESSION_KEYS) is .Some(id) { identity.push_bytes(id.raw_bytes()) }
     identity.push_byte(':')
     if input.get("agent_id") is .Some(id) { identity.push_bytes(id.raw_bytes()) }
     identity
 }
 
-priv fn is_continuation(payload: std.json.DocNode) -> bool {
-    is_true(payload, "stop_hook_active") || is_true(payload, "stopHookActive") || is_true(payload, "continuationActive")
+priv fn is_continuation(payload: blood_hooks.json.Node) -> bool {
+    payload.is_true_at("stop_hook_active") || payload.is_true_at("stopHookActive") || payload.is_true_at("continuationActive")
 }
 
-priv fn first_workspace(payload: std.json.DocNode) -> Option<str> { payload.get("workspacePaths")?.at(0)?.as_str() }
+priv fn first_workspace(payload: blood_hooks.json.Node) -> Option<str> { payload.get("workspacePaths")?.at(0)?.as_str() }
 
-priv fn working_directory(payload: std.json.DocNode) -> str needs { std.sys.Fs } fails { Problem } {
+priv fn working_directory(payload: blood_hooks.json.Node) -> str needs { std.sys.Fs } fails { Problem } {
     let named = if payload.get("cwd") is .Some(cwd) { cwd.as_str() ?? "" } else { first_workspace(payload) ?? "" }
     let place = if named.is_empty() { "." } else { named }
     try {
         let path = std.sys.Fs.resolve(place)?
         let _ = std.sys.Fs.stat(path)?
         path
-    } catch { std.sys.IoError { kind, .. } => fail Problem { message: "Stop directory: $kind" } }
+    } catch { problem => fail unreadable("Stop directory", problem) }
 }
 
-priv fn check(payload: std.json.Doc, agent: blood_hooks.event.Agent, rules: blood_hooks.safety.Rules, mut report: Report) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } fails { Problem } {
+priv fn check(payload: blood_hooks.json.Document, agent: blood_hooks.event.Agent, rules: blood_hooks.safety.Rules, mut report: Report) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner, blood_hooks.host.Children } fails { Problem } {
     let input = payload.root()
     if agent is .Antigravity {
-        let ended = text_at(input, "terminationReason") ?? ""
+        let ended = input.text_at("terminationReason") ?? ""
         if !ended.is_empty() && ended != "NO_TOOL_CALL" { return .Termination }
     }
     if is_continuation(input) { return .Recursion }
@@ -216,30 +231,30 @@ priv fn check(payload: std.json.Doc, agent: blood_hooks.event.Agent, rules: bloo
     if !rules.trusts(root) { return .Untrusted }
 
     let scope = read_scope(input)?
-    if scope is .Some(owned) { report.fix = owned.isolated }
-    let fix = report.fix
+    let fix = is_isolated(scope)
+    report.fix = fix
     let changes = find_changes(payload, root, rules, scope)?
     report.files = changes.files.len()
     if changes.files.is_empty() { return .NoFiles }
 
-    let plan = plan_checks(root, changes.files, fix)
+    let plan = plan_checks(root, changes.files)
     let cache = blood_hooks.host.cache_dir()
-    let dir = std.path.join(cache, "stop")
-    let state = std.path.join(dir, "${state_key(root, payload, agent)}.state")
+    let dir = blood_hooks.path.join(cache, "stop")
+    let state = blood_hooks.path.join(dir, "${state_key(root, payload, agent)}.state")
     let before = fingerprint(root, changes, plan, fix)
     let private = blood_hooks.host.ensure_private_dir(cache) && blood_hooks.host.ensure_private_dir(dir)
     if private && before is .Some(seen) {
         if holds(state, seen) { return .Cached }
     }
     let missing_tool = false
-    for tool in plan {
-        let .Some(program) = tool.program else {
+    for check in plan {
+        let .Some(program) = check.program else {
             missing_tool = true
             continue
         }
         let started = std.sys.Clock.now()
-        let result = try { run_check(tool, program, root, fix)? }
-        record_check(mut report, tool.name, started, result)
+        let result = try { run_check(check, program, root, fix)? }
+        record_check(mut report, check.tool.name, started, result)
     }
     let started = std.sys.Clock.now()
     let result = try { check_suppressions(root, changes)? }
@@ -252,7 +267,7 @@ priv fn check(payload: std.json.Doc, agent: blood_hooks.event.Agent, rules: bloo
     .Passed
 }
 
-priv fn state_key(root: str, payload: std.json.Doc, agent: blood_hooks.event.Agent) -> str {
+priv fn state_key(root: str, payload: blood_hooks.json.Document, agent: blood_hooks.event.Agent) -> str {
     let key = std.bytes.Bytes.new()
     key.push_str(root)
     key.push_byte(0)

@@ -1,0 +1,13 @@
+namespace blood_hooks.decimal
+
+test "reads what Rust's f64 parser reads" {
+    assert parse_f64("42.5") == .Some(42.5)
+    assert parse_f64("+.5e1") == .Some(5.0)
+    assert parse_f64("-5.") == .Some(-5.0)
+    assert parse_f64("007") == .Some(7.0)
+    assert parse_f64("29.99999999999999999999999") == .Some(30.0)
+    assert parse_f64("0.1") == .Some(0.1)
+    assert parse_f64("1e-400") == .Some(0.0)
+    if parse_f64("1e400") is .Some(value) { assert !value.is_finite() } else { assert false }
+    for text in ["", ".", "+", "e5", "1e", "1 ", "--1", "0x10", "1_0"] { assert parse_f64(text) is .None }
+}

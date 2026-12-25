@@ -21,167 +21,156 @@ pub fn Agent.label(agent: Agent) -> str {
     }
 }
 
-pub fn detect_agent(explicit: Option<Agent>, payload: std.json.Doc) -> Agent needs { std.sys.Env } {
-    if explicit is .Some(agent) { return agent }
-    let root = payload.root()
-    if first_of(root, ["toolCall", "hookEventName", "conversationId", "workspacePaths"]) is .Some(_) {
-        return .Antigravity
-    }
-    if text_is(root.get("tool_name"), "apply_patch") { return .Codex }
-    if root.get("hook_event_name") is .None && std.sys.Env.var_bytes("CODEX_HOME") is .Some(_) { return .Codex }
+pub fn detect_agent(explicit: Option<Agent>, payload: blood_hooks.json.Document) -> Agent needs { std.sys.Env } {
+    if explicit is .Some(agent) { agent } else { detect(payload.root().to_table()) }
+}
+
+priv const ANTIGRAVITY_ONLY: [str; 4] = ["toolCall", "hookEventName", "conversationId", "workspacePaths"]
+
+priv fn detect(payload: blood_hooks.json.Table) -> Agent needs { std.sys.Env } {
+    if payload.first_of(ANTIGRAVITY_ONLY) is .Some(_) { return .Antigravity }
+    if payload.first_of(["tool_name"]) is .Some(name) && name.is_text("apply_patch") { return .Codex }
+    if payload.first_of(SNAKE_CASE.event_name) is .None && std.sys.Env.var_bytes("CODEX_HOME") is .Some(_) { return .Codex }
     .Claude
 }
 
-pub fn normalize(explicit: Option<Agent>, default_event: str, payload: std.json.Doc) -> Event needs { std.sys.Env } {
-    let agent = detect_agent(explicit, payload)
-    match agent {
-        .Antigravity => normalize_antigravity(default_event, payload.root()),
-        .Claude | .Codex | .OpenCode | .Pi => normalize_snake_case(agent, default_event, payload.root()),
+pub fn normalize(explicit: Option<Agent>, default_event: str, payload: blood_hooks.json.Document) -> Event needs { std.sys.Env } {
+    let root = payload.root().to_table()
+    let agent = explicit ?? detect(root)
+    if agent is .Antigravity {
+        let call = root.first_of(["toolCall"]) ?? blood_hooks.json.Node.null()
+        return read_event(agent, default_event, root, call.to_table(), ANTIGRAVITY)
     }
+    read_event(agent, default_event, root, root, SNAKE_CASE)
 }
 
-/// The value under the first of `keys` that `node` has, `null` included.
-priv fn first_of(node: std.json.DocNode, keys: [str]) -> Option<std.json.DocNode> from { node } {
-    for key in keys {
-        if node.get(key) is .Some(found) { return .Some(found) }
-    }
-    .None
+/// The names an agent may use for each part of its payload. The first one that is there counts.
+priv struct Keys {
+    priv event_name: Vec<str>,
+    priv session_id: Vec<str>,
+    priv agent_id: Vec<str>,
+    priv tool_name: Vec<str>,
+    priv tool_input: Vec<str>,
+    priv command: Vec<str>,
+    priv path: Vec<str>,
+    priv content: Vec<str>,
+    priv edits: Vec<str>,
+    priv edit_text: Vec<str>,
+    priv tool_dir: Vec<str>,
 }
 
-priv fn text_of(node: Option<std.json.DocNode>) -> Option<str> {
-    if node is .Some(found) { found.as_str() } else { .None }
+priv const SNAKE_CASE: Keys = Keys {
+    event_name: ["hook_event_name"],
+    session_id: ["session_id", "sessionID"],
+    agent_id: ["agent_id"],
+    tool_name: ["tool_name", "tool", "toolName"],
+    tool_input: ["tool_input", "input", "args"],
+    command: ["command", "cmd"],
+    path: ["file_path", "filePath", "path"],
+    content: ["content", "new_string", "newString", "newText", "patch", "patchText"],
+    edits: ["edits"],
+    edit_text: ["new_string", "newString", "newText"],
+    tool_dir: ["workdir", "cwd"],
 }
 
-priv fn text_is(node: Option<std.json.DocNode>, wanted: str) -> bool {
-    let .Some(found) = node else { return false }
-    let .Some(bytes) = found.as_str_bytes() else { return false }
-    bytes == std.bytes.of_str(wanted)
+priv const ANTIGRAVITY: Keys = Keys {
+    event_name: ["hookEventName"],
+    session_id: ["conversationId"],
+    agent_id: [],
+    tool_name: ["name"],
+    tool_input: ["args"],
+    command: ["CommandLine", "command"],
+    path: ["Path", "TargetFile", "AbsolutePath", "file_path"],
+    content: ["Content", "Replacement", "ReplacementContent", "CodeContent"],
+    edits: ["Edits", "ReplacementChunks"],
+    edit_text: ["Replacement", "ReplacementContent"],
+    tool_dir: ["Cwd", "cwd", "workdir"],
 }
 
-priv fn normalize_antigravity(default_event: str, root: std.json.DocNode) -> Event {
-    let call = root.get("toolCall")
-    let tool_name = if call is .Some(found) { text_of(found.get("name")) ?? "" } else { "" }
-    let args: Option<std.json.DocNode> = if call is .Some(found) { found.get("args") } else { .None }
+priv const PATCH_TEXT: [str; 4] = ["patch", "patchText", "command", "input"]
 
-    let command: Option<str> = .None
-    let path: Option<str> = .None
-    let content: Option<str> = .None
-    let tool_dir: Option<str> = .None
-    if args is .Some(input) {
-        command = text_of(first_of(input, ["CommandLine", "command"]))
-        path = text_of(first_of(input, ["Path", "TargetFile", "AbsolutePath", "file_path"]))
-        content = text_of(first_of(input, ["Content", "Replacement", "ReplacementContent", "CodeContent"]))
-        if content is .None {
-            let joined = ""
-            join_edits(mut joined, input.get("Edits"), ["Replacement", "ReplacementContent"])
-            join_edits(mut joined, input.get("ReplacementChunks"), ["Replacement", "ReplacementContent"])
-            content = some_text(move joined)
-        }
-        tool_dir = text_of(first_of(input, ["Cwd", "cwd", "workdir"]))
-    }
+/// Reads the event from `root` and the tool's name and input from `call`.
+priv fn read_event(agent: Agent, default_event: str, root: blood_hooks.json.Table, call: blood_hooks.json.Table, keys: Keys) -> Event {
+    let is_antigravity = agent is .Antigravity
+    let tool_name = call.first_text(keys.tool_name) ?? ""
+    let raw_input = call.first_of(keys.tool_input) ?? blood_hooks.json.Node.null()
+    let input = raw_input.to_table()
+    let lower_name = std.text.ascii_lower_str(tool_name)
+    let is_patch = !is_antigravity && lower_name is "apply_patch" | "patch"
+
+    let command = if is_patch { Option<str>.None } else { input.first_text(keys.command) }
     let file_paths: Vec<str> = []
-    if path is .Some(found) { file_paths.push(found.clone()) }
-
-    let base = text_of(root.get("cwd"))
-    if base is .None {
-        if root.get("workspacePaths") is .Some(paths) { base = text_of(paths.at(0)) }
+    if input.first_text(keys.path) is .Some(path) {
+        if is_antigravity || path.len() > 0 { file_paths.push(path) }
     }
-    Event {
-        agent: .Antigravity,
-        event_name: text_of(root.get("hookEventName")) ?? default_event.clone(),
-        tool_kind: tool_kind(tool_name),
-        tool_name: move tool_name,
-        command: move command,
-        file_paths: move file_paths,
-        content: move content,
-        cwd: working_dir(move base, move tool_dir),
-        session_id: text_of(root.get("conversationId")),
-        from_subagent: false,
-        tool_input: object_text(args),
-    }
-}
-
-priv fn normalize_snake_case(agent: Agent, default_event: str, root: std.json.DocNode) -> Event {
-    let tool_name = text_of(first_of(root, ["tool_name", "tool", "toolName"])) ?? ""
-    let input = first_of(root, ["tool_input", "input", "args"])
-    let is_patch = tool_name.eq_ignore_ascii_case("apply_patch") || tool_name.eq_ignore_ascii_case("patch")
-
-    let command: Option<str> = .None
-    let file_paths: Vec<str> = []
-    let content: Option<str> = .None
-    let tool_dir: Option<str> = .None
-    if input is .Some(fields) {
-        if !is_patch { command = text_of(first_of(fields, ["command", "cmd"])) }
-        if text_of(first_of(fields, ["file_path", "filePath", "path"])) is .Some(path) {
-            if path.len() > 0 { file_paths.push(path.clone()) }
-        }
-        content = text_of(first_of(fields, ["content", "new_string", "newString", "newText", "patch", "patchText"]))
-        if content is .None {
-            let joined = ""
-            join_edits(mut joined, fields.get("edits"), ["new_string", "newString", "newText"])
-            content = some_text(move joined)
-        }
-        if is_patch {
-            if text_of(first_of(fields, ["patch", "patchText", "command", "input"])) is .Some(text) {
-                let patch = read_patch(text)
-                let replaces_content = patch.is_structured || patch.added.len() > 0
-                for path in move patch.paths {
-                    if !file_paths.contains(path) { file_paths.push(move path) }
-                }
-                if replaces_content { content = some_text(move patch.added) }
+    let content = input.first_text(keys.content)
+    if content is .None { content = join_edits(input, keys) }
+    if is_patch {
+        if input.first_text(PATCH_TEXT) is .Some(text) {
+            let patch = read_patch(text)
+            let replaces_content = patch.is_structured || patch.added.len() > 0
+            for path in move patch.paths {
+                if !file_paths.contains(path) { file_paths.push(move path) }
             }
+            if replaces_content { content = some_text(move patch.added) }
         }
-        tool_dir = text_of(first_of(fields, ["workdir", "cwd"]))
     }
 
-    let kind = tool_kind(tool_name)
-    if kind is .Other && command is .Some(_) && tool_name.len() == 0 { kind = .Shell }
-    let agent_id = text_of(root.get("agent_id")) ?? ""
+    let kind = tool_kind(lower_name)
+    if !is_antigravity && kind is .Other && command is .Some(_) && tool_name.len() == 0 { kind = .Shell }
+    let base = root.first_text(["cwd"])
+    if is_antigravity && base is .None { base = first_workspace(root) }
     Event {
         agent,
-        event_name: text_of(root.get("hook_event_name")) ?? default_event.clone(),
-        tool_name: move tool_name,
+        event_name: root.first_text(keys.event_name) ?? default_event.clone(),
+        tool_name,
         tool_kind: kind,
-        command: move command,
-        file_paths: move file_paths,
-        content: move content,
-        cwd: working_dir(text_of(root.get("cwd")), move tool_dir),
-        session_id: text_of(first_of(root, ["session_id", "sessionID"])),
-        from_subagent: agent_id.len() > 0,
-        tool_input: object_text(input),
+        command,
+        file_paths,
+        content,
+        cwd: working_dir(move base, input.first_text(keys.tool_dir)),
+        session_id: root.first_text(keys.session_id),
+        from_subagent: (root.first_text(keys.agent_id) ?? "").len() > 0,
+        tool_input: object_text(raw_input),
     }
 }
 
-priv fn join_edits(mut joined: str, edits: Option<std.json.DocNode>, keys: [str]) {
-    let .Some(list) = edits else { return }
-    let items = list.elems()
-    while items.next(list) is .Some(edit) {
-        if text_of(first_of(edit, keys)) is .Some(text) {
-            joined.push(text)
-            joined.push("\n")
+priv fn first_workspace(root: blood_hooks.json.Table) -> Option<str> { root.first_of(["workspacePaths"])?.at(0)?.as_str() }
+
+/// What the edits put in place, a line end after each.
+priv fn join_edits(input: blood_hooks.json.Table, keys: Keys) -> Option<str> {
+    let joined = ""
+    for i in 0..keys.edits.len() {
+        let .Some(edits) = input.first_of(keys.edits[i..i + 1]) else { continue }
+        let items = edits.items()
+        while items.next(edits) is .Some(edit) {
+            if edit.first_text(keys.edit_text) is .Some(text) {
+                joined.push(text)
+                joined.push("\n")
+            }
         }
     }
+    some_text(move joined)
 }
 
 priv fn some_text(move text: str) -> Option<str> { if text.len() == 0 { .None } else { .Some(move text) } }
 
-priv fn object_text(node: Option<std.json.DocNode>) -> str {
-    let .Some(found) = node else { return "{}" }
-    if !found.is_object() { return "{}" }
-    std.text.from_utf8_slice(found.raw_bytes()) ?? "{}"
+priv fn object_text(node: blood_hooks.json.Node) -> str {
+    if !node.is_object() { return "{}" }
+    std.text.from_utf8_slice(node.raw_bytes()) ?? "{}"
 }
 
 priv fn working_dir(move base: Option<str>, move tool_dir: Option<str>) -> Option<str> {
     let .Some(dir) = move tool_dir else { return move base }
     if dir.len() == 0 { return move base }
     match move base {
-        .Some(start) => .Some(std.path.join(start, dir)),
+        .Some(start) => .Some(blood_hooks.path.join(start, dir)),
         .None => .Some(move dir),
     }
 }
 
-priv fn tool_kind(name: str) -> ToolKind {
-    match std.text.ascii_lower_str(name) {
+priv fn tool_kind(lower_name: str) -> ToolKind {
+    match lower_name {
         "bash" | "run_command" | "shell" | "exec" | "terminal" => .Shell,
         "write" | "edit" | "multiedit" | "write_file" | "edit_file" | "write_to_file" | "replace_file_content"
         | "multi_replace_file_content" | "apply_patch" | "patch" => .FileWrite,
@@ -194,22 +183,20 @@ priv fn tool_kind(name: str) -> ToolKind {
 @derive(Show)
 pub struct BadPayload { pub message: str }
 
-/// The nesting `serde_json` accepts.
-priv const DEEPEST_NESTING: u64 = 127
+/// Room for most payloads, so that noticing the end of input takes no larger buffer.
+priv const PAYLOAD_ROOM: u64 = 16384
 
 /// Reads the hook payload from stdin. Empty input is an empty object; anything but an object fails.
-pub fn read_payload() -> std.json.Doc needs { std.sys.Stdio } fails { BadPayload } {
-    let input = std.bytes.Bytes.with_capacity(4096)
+pub fn read_payload() -> blood_hooks.json.Document needs { std.sys.Stdio } fails { BadPayload } {
+    let input = std.bytes.Bytes.with_capacity(PAYLOAD_ROOM)
     try { while std.sys.Stdio.read_in(mut input)? > 0 {} } catch {
         std.sys.IoError { .. } => fail BadPayload { message: "Failed to read hook input: stdin could not be read" }
     }
-    let payload = std.json.Doc.new()
-    if is_blank(input) { return payload }
-    try { payload.parse_bytes_into_with(input, max_depth: DEEPEST_NESTING, surrogates: .Reject)? } catch {
-        std.json.Bad { at, expected, .. } => fail BadPayload { message: describe_bad_json(input, at, expected) }
+    if is_blank(input) { return blood_hooks.json.Document.new() }
+    let payload = try { blood_hooks.json.Document.from_bytes(move input)? } catch {
+        blood_hooks.json.Malformed { problem, at } => fail BadPayload { message: describe(problem, at) }
     }
     if !payload.root().is_object() { fail BadPayload { message: "Malformed hook payload: expected JSON object" } }
-    if holds_oversized_number(payload.root()) { fail BadPayload { message: "Malformed hook JSON payload: number out of range" } }
     payload
 }
 
@@ -220,31 +207,12 @@ priv fn is_blank(input: [u8]) -> bool {
     true
 }
 
-priv fn describe_bad_json(input: [u8], at: u64, expected: str) -> str {
-    try {
-        let _ = std.bytes.validate_utf8(input)?
-        "Malformed hook JSON payload: expected $expected at byte $at"
-    } catch { std.Malformed { .. } => "Failed to read hook input: stream did not contain valid UTF-8" }
-}
-
-/// Whether any number is too large for an `f64`, which `serde_json` refuses.
-priv fn holds_oversized_number(node: std.json.DocNode) -> bool {
-    match node.kind() {
-        .Null | .Bool | .Str => false,
-        .Number => node.as_f64() is .None,
-        .Array => {
-            let items = node.elems()
-            while items.next(node) is .Some(item) {
-                if holds_oversized_number(item) { return true }
-            }
-            false
-        }
-        .Object => {
-            let fields = node.fields()
-            while fields.next(node) is .Some(field) {
-                if holds_oversized_number(field.value) { return true }
-            }
-            false
-        }
+priv fn describe(problem: blood_hooks.json.Problem, at: u64) -> str {
+    let cause = match problem {
+        .NotUtf8 => return "Failed to read hook input: stream did not contain valid UTF-8",
+        .Syntax => "invalid JSON",
+        .TooDeep => "nested too deeply",
+        .NumberTooLarge => "number out of range",
     }
+    "Malformed hook JSON payload: $cause at byte $at"
 }

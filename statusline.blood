@@ -1,17 +1,19 @@
 namespace blood_hooks.statusline
 
+priv const LARGEST_SHOWN: f64 = 1e18
+
 pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let payload = blood_hooks.event.read_payload() ?? std.json.Doc.new()
+    let payload = blood_hooks.event.read_payload() ?? blood_hooks.json.Document.new()
     let working_dir = std.sys.Fs.resolve(".") ?? "."
     let line = render(payload, std.sys.Env.var("HOME"), working_dir)
     line.push("\n")
     try { std.sys.Stdio.write_out(line)?; 0 } catch { std.sys.IoError { .. } => 1 }
 }
 
-priv fn render(payload: std.json.Doc, home: Option<str>, working_dir: str) -> str needs { std.sys.Fs } {
+priv fn render(payload: blood_hooks.json.Document, home: Option<str>, working_dir: str) -> str needs { std.sys.Fs } {
     let root = payload.root()
     let workspace = root.get("workspace")
-    let named_dir: Option<std.json.DocNode> = if workspace is .Some(found) { found.get("current_dir") } else { .None }
+    let named_dir: Option<blood_hooks.json.Node> = if workspace is .Some(found) { found.get("current_dir") } else { .None }
     if named_dir is .None { named_dir = root.get("cwd") }
     let cwd = filled_text(named_dir) ?? working_dir.clone()
 
@@ -23,24 +25,28 @@ priv fn render(payload: std.json.Doc, home: Option<str>, working_dir: str) -> st
         if filled_text(model.get("display_name")) is .Some(name) { line.push(" \x1b[0;90m| $name\x1b[0m") }
     }
     if root.get("context_window") is .Some(window) {
-        if percentage(window.get("used_percentage")) is .Some(used) {
-            line.push(" \x1b[0;90m| ctx ${std.text.fmt_f64_fixed_ties_even(used, 0)}%\x1b[0m")
-        }
+        if rounded(window.get("used_percentage")) is .Some(used) { line.push(" \x1b[0;90m| ctx $used%\x1b[0m") }
     }
     line
 }
 
-priv fn filled_text(node: Option<std.json.DocNode>) -> Option<str> {
+priv fn filled_text(node: Option<blood_hooks.json.Node>) -> Option<str> {
     let .Some(found) = node else { return .None }
     let text = found.as_str()?
     if text.len() == 0 { .None } else { .Some(move text) }
 }
 
-priv fn percentage(node: Option<std.json.DocNode>) -> Option<f64> {
+/// The number, also when it is written in a string, rounded with halves going to the even neighbour.
+priv fn rounded(node: Option<blood_hooks.json.Node>) -> Option<str> {
     let .Some(found) = node else { return .None }
-    if found.as_f64() is .Some(number) { return .Some(number) }
-    let text = found.as_str()?
-    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    let value = found.as_f64() ?? blood_hooks.decimal.parse_f64(found.as_str()?)?
+    let size = value.abs()
+    if !(size < LARGEST_SHOWN) { return .None }
+    let whole = size.to_u64()
+    let rest = size - whole.to_f64()
+    if rest > 0.5 || rest == 0.5 && whole % 2 == 1 { whole += 1 }
+    let sign = if std.f64.copysign(1.0, value) < 0.0 { "-" } else { "" }
+    .Some("$sign$whole")
 }
 
 priv fn trim_trailing_slash(path: str) -> str {

@@ -22,7 +22,7 @@ The hook runs before every tool call. `pre-tool` is the hot path.
 
 - Take `let bytes: [u8] = text` once and index that. Borrow (`view`, `[T]`, `get_view`) and clone only what outlives its source.
 - Check cheaply first: skip a whole analysis when a short substring search rules it out.
-- No regex package, no `std.json.Value` on the hot path (use `std.json.Doc`), no threads.
+- No regex package, no threads. JSON goes through `blood_hooks.json`, not `std.json`; use `to_table` for several lookups in one object.
 - Prefer one shared function over several specialised ones: generic instantiations and inlining cost size.
 
 ## Safety

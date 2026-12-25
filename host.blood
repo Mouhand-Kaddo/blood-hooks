@@ -19,7 +19,8 @@ pub layer Owner.Live: Owner needs { UserIds, std.os.Libc, std.sys.FsSys } {
         try { .Some(std.sys.stat_uid(fd.fstat()?)) } catch { std.os.Errno { .. } => .None }
     }
     fn of_path(path: str) -> Option<u32> {
-        try { .Some(std.sys.stat_uid(std.os.lstat(path)?)) } catch { std.os.Errno { .. } => .None }
+        let status = std.sys.zero_stat()
+        if std.os.lstat_code(path, mut status) == 0 { .Some(std.sys.stat_uid(status)) } else { .None }
     }
     fn make_private(fd: std.os.Fd) {
         let _ = std.sys.FsSys.fchmod(fd.borrow().raw_fd(), OWNER_READS_AND_WRITES) ?? 0
@@ -47,22 +48,19 @@ pub struct GitState { pub root: str, pub head: str, pub index_mtime: u64 }
 
 /// Reads the repository around `start` from its files, without running git.
 pub fn inspect_git(start: str) -> GitState needs { std.sys.Fs } {
-    loop (dir: str = start.clone()) {
-        let dot_git = std.path.join(dir, ".git")
+    let dir = start.clone()
+    while true {
+        let dot_git = blood_hooks.path.join(dir, ".git")
         if follow(dot_git) is .Some(found) {
-            let git_dir = if found.kind is .Dir { dot_git.clone() } else { linked_git_dir(dir, dot_git) ?? dot_git.clone() }
-            let head = read_text(std.path.join(git_dir, "HEAD")) ?? ""
-            break GitState {
-                root: dir.clone(),
-                head: std.text.trim(head),
-                index_mtime: modified_seconds(std.path.join(git_dir, "index")),
-            }
+            let git_dir = if found.kind is .Dir { dot_git } else { linked_git_dir(dir, dot_git) ?? dot_git }
+            let index_mtime = modified_seconds(blood_hooks.path.join(git_dir, "index"))
+            let head = std.text.trim(read_text(blood_hooks.path.join(git_dir, "HEAD")) ?? "")
+            return GitState { root: dir, head, index_mtime }
         }
-        let parent = try { std.path.parent(dir)? } catch {
-            NotFound {} => break GitState { root: start.clone(), head: "none", index_mtime: 0 }
-        }
-        continue(move parent)
+        let .Some(parent) = blood_hooks.path.parent(dir) else { break }
+        dir = parent.to_owned()
     }
+    GitState { root: start.clone(), head: "none", index_mtime: 0 }
 }
 
 priv fn follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -79,7 +77,7 @@ priv fn linked_git_dir(dir: str, dot_git: str) -> Option<str> needs { std.sys.Fs
     let label = "gitdir:"
     if !line.starts_with(label) { return .None }
     let target = std.text.trim(line[label.len()..line.len()])
-    .Some(std.path.join(dir, target))
+    .Some(blood_hooks.path.join(dir, target))
 }
 
 priv fn modified_seconds(path: str) -> u64 needs { std.sys.Fs } {
@@ -106,7 +104,7 @@ priv fn belongs_to_user_alone(path: str, kind: std.sys.FileKind) -> bool needs {
 }
 
 priv fn create_private_dirs(dir: str) needs { std.sys.Fs } {
-    if std.path.parent_view(dir) is .Some(parent) {
+    if blood_hooks.path.parent(dir) is .Some(parent) {
         if parent.len() > 0 && lstat(parent) is .None { create_private_dirs(parent) }
     }
     std.sys.Fs.create_dir_mode(dir, OWNER_ONLY_DIR) ?? ()
@@ -114,7 +112,7 @@ priv fn create_private_dirs(dir: str) needs { std.sys.Fs } {
 
 pub fn write_private_file(dir: str, target: str, content: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Owner } {
     if !ensure_private_dir(dir) { return false }
-    let draft = std.path.join(dir, ".tmp-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+    let draft = blood_hooks.path.join(dir, ".tmp-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(draft), .CreateNew, OWNER_READS_AND_WRITES)?
         errdefer remove_quietly(draft)
@@ -133,7 +131,7 @@ priv fn remove_quietly(path: str) needs { std.sys.Fs } {
 /// Appends each of `lines` with a newline, creating the file for this user alone. It refuses a symlink
 /// and a file that someone else owns or can write.
 pub fn append_private_lines(path: str, lines: [str]) -> bool needs { std.sys.Fs, Owner } {
-    if std.path.parent_view(path) is .Some(parent) {
+    if blood_hooks.path.parent(path) is .Some(parent) {
         if parent.len() > 0 && !ensure_private_dir(parent) { return false }
     }
     let text = std.bytes.Bytes.new()
@@ -157,11 +155,11 @@ pub fn append_private_lines(path: str, lines: [str]) -> bool needs { std.sys.Fs,
 
 pub fn cache_dir() -> str needs { std.sys.Env, Owner } {
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(cache) {
-        if cache.len() > 0 { return std.path.join(cache, "blood-hooks") }
+        if cache.len() > 0 { return blood_hooks.path.join(cache, "blood-hooks") }
     }
-    if std.sys.Env.var("HOME") is .Some(home) { return std.path.join(home, ".cache/blood-hooks") }
+    if std.sys.Env.var("HOME") is .Some(home) { return blood_hooks.path.join(home, ".cache/blood-hooks") }
     let temporary = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    std.path.join(temporary, "blood-hooks-cache-${Owner.effective_user()}")
+    blood_hooks.path.join(temporary, "blood-hooks-cache-${Owner.effective_user()}")
 }
 
 @overflow(wrap)
@@ -172,3 +170,203 @@ pub fn fnv1a_extend(hash: u64, bytes: [u8]) -> u64 {
 }
 
 pub fn fnv1a_hex(bytes: [u8]) -> str { std.text.fmt_hex_u64(fnv1a_extend(0xcbf29ce484222325, bytes), 16) }
+
+/// A program looked up on `PATH`, its arguments as separate words, and the folder to run it in.
+pub struct Command { pub program: str, pub args: Vec<str>, pub dir: str }
+
+pub struct Finished { pub exit: std.sys.Exit, pub stdout: std.bytes.Bytes, pub stderr: std.bytes.Bytes }
+
+pub service Children {
+    /// Runs `command` to its end with `input` on its standard input.
+    fn run(command: Command, input: [u8]) -> Finished fails { std.sys.IoError };
+}
+
+pub extern service ProcessCalls {
+    fn pipe(mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn chdir(dir: u64) -> i32 fails { std.os.Errno } = "chdir";
+    fn execvp(program: u64, @ptr words: [u64]) -> i32 fails { std.os.Errno } = "execvp";
+    fn exit_now(status: i32) = "_exit";
+    fn strndup(text: [u8]) -> u64 = "strndup";
+    fn free(copy: u64) = "free";
+    fn close(fd: i32) -> i32 = "close";
+    fn kill(pid: i32, number: i32) -> i32 = "kill";
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+}
+
+pub layer Children.Live: Children needs { ProcessCalls, std.os.Libc } {
+    fn run(command: Command, input: [u8]) -> Finished fails { std.sys.IoError } {
+        try { start_and_finish(command, input)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, command.program) }
+    }
+}
+
+priv const DEFAULT_ACTION: u64 = 0
+priv const IGNORED: u64 = 1
+priv const DUPLICATE_FROM: i32 = 0
+priv const FIRST_FD_AFTER_STDERR: i32 = 3
+priv const PIPE_CHUNK: u64 = 65_536
+priv const CLOSED: i32 = -1
+priv const CLOSED_PIPE: std.sys.PipePair = std.sys.PipePair { read: CLOSED, write: CLOSED }
+
+@derive(Copy)
+priv struct Pipes {
+    stdin: std.sys.PipePair = CLOSED_PIPE,
+    stdout: std.sys.PipePair = CLOSED_PIPE,
+    stderr: std.sys.PipePair = CLOSED_PIPE,
+    /// Carries the reason when the child could not become the program.
+    launch: std.sys.PipePair = CLOSED_PIPE,
+}
+
+priv fn start_and_finish(command: Command, input: [u8]) -> Finished needs { ProcessCalls, std.os.Libc } fails { std.os.Errno } {
+    let dir: Vec<u64> = []
+    defer free_c_strings(mut dir)
+    push_c_string(mut dir, command.dir)?
+    let words: Vec<u64> = []
+    defer free_c_strings(mut words)
+    push_c_string(mut words, command.program)?
+    for arg in command.args { push_c_string(mut words, arg)? }
+    words.push(0)
+    let pipes = Pipes {}
+    defer close_pipes(mut pipes)
+    open_pipe(mut pipes.stdin)?
+    open_pipe(mut pipes.stdout)?
+    open_pipe(mut pipes.stderr)?
+    open_pipe(mut pipes.launch)?
+
+    let pid = ProcessCalls.fork()?
+    if pid == 0 { become(words, dir[0], pipes) }
+    close_end(mut pipes.stdin.read)
+    close_end(mut pipes.stdout.write)
+    close_end(mut pipes.stderr.write)
+    close_end(mut pipes.launch.write)
+
+    let finished = Finished { exit: .Unknown, stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+    let sigpipe = ProcessCalls.signal(std.sys.SIGPIPE, IGNORED)
+    let exchanged = try { exchange(mut pipes, input, mut finished)? }
+    let _ = ProcessCalls.signal(std.sys.SIGPIPE, sigpipe)
+    if exchanged is .Err(_) { let _ = ProcessCalls.kill(pid, std.sys.SIGKILL) }
+    finished.exit = reap(pid)?
+    if launch_failure(pipes)? is .Some(code) { fail std.os.Errno { code } }
+    exchanged?
+    finished
+}
+
+/// Why the child could not become the program, read once it has ended.
+priv fn launch_failure(pipes: Pipes) -> Option<i32> needs { std.os.Libc } fails { std.os.Errno } {
+    let reason = std.bytes.Bytes.zeroed(4)
+    if std.sys.read_raw(pipes.launch.read, mut reason)? < reason.len() { return .None }
+    let code = std.bytes.Reader.new(reason)
+    .Some((code.u32_le()?).to_i32())
+}
+
+/// Adds the address of a copy of `text` that ends in a zero byte. Freeing it is up to the caller.
+priv fn push_c_string(mut strings: Vec<u64>, text: [u8]) needs { ProcessCalls } fails { std.os.Errno } {
+    if std.bytes.find_byte(text, 0, text.len, 0) < text.len { fail std.os.Errno { code: std.os.EINVAL } }
+    let copy = ProcessCalls.strndup(text)
+    if copy == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    strings.push(copy)
+}
+
+priv fn free_c_strings(mut strings: Vec<u64>) needs { ProcessCalls } {
+    for string in strings { ProcessCalls.free(string) }
+    strings.clear()
+}
+
+priv fn open_pipe(mut pipe: std.sys.PipePair) needs { ProcessCalls, std.os.Libc } fails { std.os.Errno } {
+    let _ = ProcessCalls.pipe(mut pipe)?
+    keep_from_child(mut pipe.read)?
+    keep_from_child(mut pipe.write)?
+}
+
+/// Closes `fd` when a program starts. Moves it first when it took the number of a standard stream
+/// that this process was started without.
+priv fn keep_from_child(mut fd: i32) needs { ProcessCalls, std.os.Libc } fails { std.os.Errno } {
+    if fd < FIRST_FD_AFTER_STDERR {
+        let higher = std.os.Libc.fcntl(fd, DUPLICATE_FROM, FIRST_FD_AFTER_STDERR)?
+        close_end(mut fd)
+        fd = higher
+    }
+    std.sys.close_on_exec(fd)?
+}
+
+priv fn close_pipes(mut pipes: Pipes) needs { ProcessCalls } {
+    close_pipe(mut pipes.stdin)
+    close_pipe(mut pipes.stdout)
+    close_pipe(mut pipes.stderr)
+    close_pipe(mut pipes.launch)
+}
+
+priv fn close_pipe(mut pipe: std.sys.PipePair) needs { ProcessCalls } {
+    close_end(mut pipe.read)
+    close_end(mut pipe.write)
+}
+
+priv fn close_end(mut fd: i32) needs { ProcessCalls } {
+    if fd == CLOSED { return }
+    let _ = ProcessCalls.close(fd)
+    fd = CLOSED
+}
+
+/// Turns the forked copy of this process into the program and never returns.
+priv fn become(words: [u64], dir: u64, pipes: Pipes) needs { ProcessCalls, std.os.Libc } {
+    let _ = ProcessCalls.signal(std.sys.SIGPIPE, DEFAULT_ACTION)
+    try {
+        let _ = ProcessCalls.dup2(pipes.stdin.read, 0)?
+        let _ = ProcessCalls.dup2(pipes.stdout.write, 1)?
+        let _ = ProcessCalls.dup2(pipes.stderr.write, 2)?
+        let _ = ProcessCalls.chdir(dir)?
+        let _ = ProcessCalls.execvp(words[0], words)?
+    } catch {
+        std.os.Errno { code } => {
+            let reason = std.bytes.Bytes.new()
+            reason.push_u32_le(code.to_u32())
+            let _ = std.os.Libc.write(pipes.launch.write, reason) ?? 0
+        },
+    }
+    ProcessCalls.exit_now(127)
+}
+
+/// Serves whichever pipe is ready, so neither process waits for the other for ever.
+priv fn exchange(mut pipes: Pipes, input: [u8], mut finished: Finished) needs { ProcessCalls, std.os.Libc } fails { std.os.Errno } {
+    let chunk = std.bytes.Bytes.zeroed(PIPE_CHUNK)
+    let _ = std.os.Libc.fcntl(pipes.stdin.write, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    let sent: u64 = 0
+    while true {
+        if sent == input.len { close_end(mut pipes.stdin.write) }
+        if pipes.stdin.write == CLOSED && pipes.stdout.read == CLOSED && pipes.stderr.read == CLOSED { break }
+        let ready = std.os.poll_batch(pipes.stdin.write, std.os.POLLOUT)
+        ready.items[1] = std.os.PollFd { fd: pipes.stdout.read, events: std.os.POLLIN, revents: 0 }
+        ready.items[2] = std.os.PollFd { fd: pipes.stderr.read, events: std.os.POLLIN, revents: 0 }
+        let _ = unless_interrupted(try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(3), -1)?.to_i64() })?
+        if ready.items[0].revents != 0 {
+            sent += unless_interrupted(try { std.os.Libc.write(pipes.stdin.write, input[sent..input.len])? })?
+        }
+        if ready.items[1].revents != 0 { receive(mut pipes.stdout.read, mut chunk, mut finished.stdout)? }
+        if ready.items[2].revents != 0 { receive(mut pipes.stderr.read, mut chunk, mut finished.stderr)? }
+    }
+}
+
+/// Appends what one read gives, and closes `fd` at the end of its stream.
+priv fn receive(mut fd: i32, mut chunk: std.bytes.Bytes, mut received: std.bytes.Bytes) needs { ProcessCalls, std.os.Libc } fails { std.os.Errno } {
+    let count = std.sys.read_raw(fd, mut chunk)?
+    if count == 0 { close_end(mut fd) } else { received.push_bytes(chunk.view_range(0, count)) }
+}
+
+/// The count a call returned, or 0 when a signal or a full pipe asks to try again.
+priv fn unless_interrupted(called: Result<i64, std.os.Errno>) -> u64 fails { std.os.Errno } {
+    match called {
+        .Ok(count) => count.to_u64(),
+        .Err(problem) => {
+            if problem.code != std.os.EINTR && problem.code != std.os.EAGAIN { fail std.os.Errno { code: problem.code } }
+            0
+        },
+    }
+}
+
+priv fn reap(pid: i32) -> std.sys.Exit needs { ProcessCalls } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    while unless_interrupted(try { ProcessCalls.waitpid(pid, mut status, 0)?.to_i64() })? == 0 {}
+    std.sys.wait_exit(status.value)
+}

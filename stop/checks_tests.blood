@@ -27,3 +27,56 @@ test "vets each go package once" {
     assert packages[0] == "./"
     assert packages[1] == "./api"
 }
+
+priv layer PretendPrograms: blood_hooks.host.Children {
+    fn run(command: blood_hooks.host.Command, _input: [u8]) -> blood_hooks.host.Finished fails { std.sys.IoError } {
+        let finished = blood_hooks.host.Finished { exit: .Code(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        match command.program {
+            "/quiet" => {},
+            "/words" => finished.stdout.push_str(blood_hooks.text.join(command.args, "|")),
+            "/broken" => {
+                finished.exit = .Code(2)
+                finished.stderr.push_str("bad syntax\n")
+            },
+            "/killed" => finished.exit = .Signal(9),
+            _ => fail std.sys.io(.NotFound, command.program),
+        }
+        finished
+    }
+}
+
+priv fn complaint(tool: Tool, program: str, fix: bool) -> str needs { std.sys.Fs, blood_hooks.host.Children } {
+    let check = Check { tool: tool.clone(), program: .Some(program.clone()), files: ["a b.go"] }
+    try {
+        run_check(check, program, "/", fix)?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "a check fails on its exit status, and gofmt on any output" {
+    provide { std.sys.MemFs, PretendPrograms } {
+        assert complaint(ESLINT, "/quiet", false) == ""
+        assert complaint(ESLINT, "/words", false) == ""
+        assert complaint(GOFMT, "/words", false) == "Needs formatting:\n-l|--|a b.go"
+        assert complaint(GOFMT, "/words", true) == ""
+        assert complaint(RUFF_CHECK, "/broken", false) == "bad syntax"
+        assert complaint(RUFF_CHECK, "/killed", false) == "ruff check failed (signal: 9 (SIGKILL))"
+        assert complaint(RUFF_CHECK, "/missing", false).starts_with("ruff check: ")
+    }
+}
+
+test "tools come from the repository first and are fixed or checked by their own arguments" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin::/usr/bin")
+        for dir in ["/repo/.venv/bin", "/usr/bin"] { std.sys.Fs.make_dir_all(dir)? }
+        for file in ["/repo/ruff.toml", "/repo/.venv/bin/ruff", "/usr/bin/ruff", "/repo/go.mod", "/usr/bin/gofmt"] { std.sys.write_text(file, "")? }
+        let files: Vec<ChangedFile> = [ChangedFile { path: "a.py", untracked: false }, ChangedFile { path: "x/b.go", untracked: true }, ChangedFile { path: "c.rs", untracked: true }]
+        let plan = plan_checks("/repo", files)
+        assert plan.len() == 4
+        assert plan[0].tool.name == "ruff format"
+        assert plan[1].program == .Some("/repo/.venv/bin/ruff")
+        assert plan[2].program == .Some("/usr/bin/gofmt")
+        assert plan[3].program == .None
+        assert plan[3].files == ["./x"]
+    }
+}

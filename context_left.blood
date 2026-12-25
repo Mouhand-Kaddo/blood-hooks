@@ -7,27 +7,30 @@ priv const SMALLEST_COMPACTION_WINDOW: u64 = 100000
 
 /// Tells Claude how much context it has left after each batch of tool calls.
 pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let payload = blood_hooks.event.read_payload() ?? std.json.Doc.new()
+    let payload = blood_hooks.event.read_payload() ?? blood_hooks.json.Document.new()
     if report(payload) is .Some(text) {
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"hookSpecificOutput\":{\"additionalContext\":")
-        std.json.push_str(mut out, text)
-        out.push_str(",\"hookEventName\":\"PostToolBatch\"}}\n")
-        try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1 }
+        let answer = blood_hooks.json.Writer.new()
+        answer.begin_object()
+        answer.key("hookSpecificOutput")
+        answer.begin_object()
+        answer.field("additionalContext", text)
+        answer.field("hookEventName", "PostToolBatch")
+        answer.end_object()
+        answer.end_object()
+        let line = answer.finish()
+        line.push("\n")
+        try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => return 1 }
     }
     0
 }
 
-pub fn transcript_path(payload: std.json.Doc) -> Option<str> {
-    let session = payload.root().get("transcript_path")?.as_str()?
-    let .Some(agent_id) = payload.root().get("agent_id") else { return .Some(move session) }
-    let .Some(id) = agent_id.as_str() else { return .Some(move session) }
-    let folder = std.path.with_extension(session, "") ?? ""
-    let file = std.path.join("subagents", "agent-$id.jsonl")
-    .Some(std.path.join(folder, file))
+pub fn transcript_path(payload: blood_hooks.json.Document) -> Option<str> {
+    let session = payload.root().text_at("transcript_path")?
+    let .Some(id) = payload.root().text_at("agent_id") else { return .Some(move session) }
+    .Some("${blood_hooks.path.without_extension(session)}/subagents/agent-$id.jsonl")
 }
 
-priv fn report(payload: std.json.Doc) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+priv fn report(payload: blood_hooks.json.Document) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let model_window = payload.root().get("context_window")?.get("context_window_size")?.as_u64()?
     let used = used_tokens(transcript_path(payload)?)?
     .Some(describe(used, model_window, compaction_window(payload)))
@@ -86,10 +89,10 @@ priv fn latest_usage(transcript: [u8]) -> LatestUsage {
 priv fn line_usage(line: [u8]) -> LatestUsage {
     if !holds(line, "\"usage\"") && !holds(line, "\"compact_boundary\"") { return .Missing }
     let text = std.text.from_utf8_lossy(line)
-    let entry = std.json.Doc.parse(text) ?? std.json.Doc.new()
+    let entry = try { blood_hooks.json.parse(text)? } catch { blood_hooks.json.Malformed { .. } => return .Missing }
     if field_is(entry, "subtype", "compact_boundary") { return .ClearedByCompaction }
     if !field_is(entry, "type", "assistant") { return .Missing }
-    let .Some(message) = entry.root().get("message") else { return .Missing }
+    let .Some(message) = entry.get("message") else { return .Missing }
     let .Some(usage) = message.get("usage") else { return .Missing }
     let used = sum_tokens(usage)
     if used > 0 { .Tokens { used } } else { .Missing }
@@ -99,13 +102,13 @@ priv fn holds(line: [u8], needle: str) -> bool {
     std.bytes.find(line, 0, line.len(), needle) < line.len()
 }
 
-priv fn field_is(entry: std.json.Doc, key: str, wanted: str) -> bool {
-    let .Some(field) = entry.root().get(key) else { return false }
-    field.as_str() == .Some(wanted.clone())
+priv fn field_is(entry: blood_hooks.json.Node, key: str, wanted: str) -> bool {
+    let .Some(field) = entry.get(key) else { return false }
+    field.is_text(wanted)
 }
 
 @overflow(wrap)
-priv fn sum_tokens(usage: std.json.DocNode) -> u64 {
+priv fn sum_tokens(usage: blood_hooks.json.Node) -> u64 {
     let total: u64 = 0
     for key in ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] {
         if usage.get(key) is .Some(count) { total += count.as_u64() ?? 0 }
@@ -113,35 +116,34 @@ priv fn sum_tokens(usage: std.json.DocNode) -> u64 {
     total
 }
 
-priv fn compaction_window(payload: std.json.Doc) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+priv fn compaction_window(payload: blood_hooks.json.Document) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var("CLAUDE_CODE_AUTO_COMPACT_WINDOW") is .Some(size) {
         if parse_window(size) is .Some(window) { return .Some(window) }
     }
-    let model = if payload.root().get("model") is .Some(name) { name.as_str() ?? "" } else { "" }
+    let model = payload.root().text_at("model") ?? ""
     let settings_text = read_settings()?
-    let settings = std.json.Doc.parse_bytes(settings_text) ?? std.json.Doc.new()
-    window_from_settings(settings, model)
+    try { window_from_settings(blood_hooks.json.parse(settings_text)?, model) } catch { blood_hooks.json.Malformed { .. } => .None }
 }
 
 priv fn read_settings() -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
     let folder = match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
         .Some(dir) => dir,
-        .None => std.path.join(std.sys.Env.var("HOME")?, ".claude"),
+        .None => blood_hooks.path.join(std.sys.Env.var("HOME")?, ".claude"),
     }
-    let path = std.path.join(folder, "settings.json")
+    let path = blood_hooks.path.join(folder, "settings.json")
     try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
 }
 
-priv fn window_from_settings(settings: std.json.Doc, model: str) -> Option<u64> {
-    if settings.root().get("modelSettings") is .Some(models) {
+priv fn window_from_settings(settings: blood_hooks.json.Node, model: str) -> Option<u64> {
+    if settings.get("modelSettings") is .Some(models) {
         if models.get(model) is .Some(saved) {
             if window_of(saved) is .Some(window) { return .Some(window) }
         }
     }
-    window_of(settings.root())
+    window_of(settings)
 }
 
-priv fn window_of(node: std.json.DocNode) -> Option<u64> { node.get("autoCompactWindow")?.as_u64() }
+priv fn window_of(node: blood_hooks.json.Node) -> Option<u64> { node.get("autoCompactWindow")?.as_u64() }
 
 @overflow(wrap)
 priv fn parse_window(size: str) -> Option<u64> {

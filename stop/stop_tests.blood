@@ -12,8 +12,8 @@ test "untracked dependency and build folders are not checked" {
     for path in checked { assert !is_dependency_or_build_path(path) }
 }
 
-priv fn scope_of(text: str) -> Option<Scope> fails { Problem, std.json.Bad } {
-    let payload = std.json.Doc.parse(text)?
+priv fn scope_of(text: str) -> Option<Scope> fails { Problem, blood_hooks.json.Malformed } {
+    let payload = blood_hooks.json.Document.parse(text)?
     read_scope(payload.root())?
 }
 
@@ -37,7 +37,7 @@ test "refuses a scope it does not fully understand" {
         "{\"blood_hooks\":[]}",
     ]
     for text in broken {
-        assert (try { scope_of(text)?.is_some() } catch { Problem { message } => message == "Invalid blood_hooks scope", std.json.Bad { .. } => false })
+        assert (try { scope_of(text)?.is_some() } catch { Problem { message } => message == "Invalid blood_hooks scope", blood_hooks.json.Malformed { .. } => false })
     }
 }
 

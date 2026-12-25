@@ -1,11 +1,11 @@
 namespace blood_hooks.wait
 
-priv fn check_payload(agent: blood_hooks.event.Agent, text: str) -> Option<blood_hooks.event.Decision> fails { std.json.Bad } {
-    let payload = std.json.Doc.parse(text)?
+priv fn check_payload(agent: blood_hooks.event.Agent, text: str) -> Option<blood_hooks.event.Decision> fails { blood_hooks.json.Malformed } {
+    let payload = blood_hooks.json.Document.parse(text)?
     provide { std.sys.Env.Test } { check(blood_hooks.event.normalize(.Some(agent), "PreToolUse", payload)) }
 }
 
-priv fn denied(command: str) -> bool fails { std.json.Bad } {
+priv fn denied(command: str) -> bool fails { blood_hooks.json.Malformed } {
     let input = std.bytes.Bytes.new()
     std.json.push_str(mut input, command)
     let quoted = std.text.from_utf8_lossy(input)

@@ -36,7 +36,7 @@ test "ignores the same words outside comments" {
 }
 
 test "a diff reports only suppressions its hunk or a deleted file did not already have" {
-    let search = SuppressionSearch { fresh: [], removed: Map.new() }
+    let search = SuppressionSearch { fresh: [], removed: [] }
     read_diff(mut search, """
 --- a/app.py
 +++ b/app.py	

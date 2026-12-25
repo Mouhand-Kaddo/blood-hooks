@@ -6,6 +6,10 @@ It is a port of agent-hook, which is written in Rust. The same input should give
 
 It needs Blood 0.0.23. Blood is a pre-alpha language and its compiler has known bugs, some of which can produce a wrong program without a warning. Run the tests and the parity check below on every build before you rely on it.
 
+On an ordinary command the pre-tool check takes about 0.27 ms from launch to exit, against 0.55 ms for agent-hook 0.2.0, and the binary is 449 KB against 973 KB. `tools/bench.sh` measures both.
+
+It differs from agent-hook on purpose in two places, both stricter: a symlink whose target is not valid UTF-8 is refused, and so is a rules file that is not a JSON object.
+
 ## Subcommands
 
 - `pre-tool` checks a tool call before it runs.
@@ -51,7 +55,7 @@ python3 tests/parity.py
 tools/bench.sh
 ```
 
-- `tools/build.sh [0|1|2|3|s|z]` writes `./blood-hooks`. The optimisation level defaults to `3`. On 64-bit x86 Linux it links statically against musl, because a static binary starts faster. It downloads a pinned musl package, checks its SHA-256 and unpacks it into `.toolchain/`; nothing is installed on the system. Other machines get a normal build.
+- `tools/build.sh [0|1|2|3|s|z]` writes `./blood-hooks`. The optimisation level defaults to `z`, the smallest, which starts as fast as the others. On 64-bit x86 Linux it links statically against musl, because a static binary starts faster. It downloads a pinned musl package, checks its SHA-256 and unpacks it into `.toolchain/`; nothing is installed on the system. `tools/startup.c` skips the Blood runtime's own read of `/proc/self/environ`, which only looks for a thread limit and costs 45 µs per launch. Other machines get a normal build.
 - `python3 -m unittest discover tests` runs the built binary from outside. Set `BLOOD_HOOKS_BIN` to test another one.
 - `tests/parity.py` sends the cases in `tests/parity_cases.jsonl` to both the Rust binary and this one and reports every difference. Only the wording of JSON parse errors may differ. It expects a release build of agent-hook in `../agent-hook`; `--rust` and `--blood` take other paths.
   - `--transcripts ~/.claude/projects --limit 20000` uses the shell, read and write calls from your Claude Code transcripts instead. The commands are never run. If something differs, the payloads go to a private file in the temporary folder. That file may hold secrets, so delete it when you are done.

@@ -33,7 +33,7 @@ fetch_musl() {
     rm -rf "$staging"
 }
 
-level=${1:-3}
+level=${1:-z}
 case "$level" in
     -h | --help)
         usage
@@ -57,5 +57,5 @@ if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
     export BLOOD_CC="$root/tools/cc-musl"
 fi
 
-"$blood" build --release --opt "$level" -o blood-hooks
+"$blood" build --release --opt "$level" --strip-blame -o blood-hooks
 echo "blood-hooks: $(wc -c <blood-hooks) bytes, -O$level"

@@ -1,7 +1,7 @@
 namespace blood_hooks.event
 
-priv fn event_from(text: str) -> Event needs { std.sys.Env } fails { std.json.Bad } {
-    let payload = std.json.Doc.parse(text)?
+priv fn event_from(text: str) -> Event needs { std.sys.Env } fails { blood_hooks.json.Malformed } {
+    let payload = blood_hooks.json.Document.parse(text)?
     normalize(.None, "PreToolUse", payload)
 }
 
@@ -15,13 +15,13 @@ test "flags name agents in any case" {
 
 test "detects the agent from the payload" {
     provide { std.sys.Env.Test } {
-        assert detect_agent(.Some(.Pi), std.json.Doc.parse(r#"{"toolCall":{}}"#)?) == .Pi
-        assert detect_agent(.None, std.json.Doc.parse(r#"{"conversationId":null}"#)?) == .Antigravity
-        assert detect_agent(.None, std.json.Doc.parse(r#"{"tool_name":"apply_patch"}"#)?) == .Codex
-        assert detect_agent(.None, std.json.Doc.new()) == .Claude
+        assert detect_agent(.Some(.Pi), blood_hooks.json.Document.parse(r#"{"toolCall":{}}"#)?) == .Pi
+        assert detect_agent(.None, blood_hooks.json.Document.parse(r#"{"conversationId":null}"#)?) == .Antigravity
+        assert detect_agent(.None, blood_hooks.json.Document.parse(r#"{"tool_name":"apply_patch"}"#)?) == .Codex
+        assert detect_agent(.None, blood_hooks.json.Document.new()) == .Claude
         std.sys.Env.Test.set("CODEX_HOME", "")
-        assert detect_agent(.None, std.json.Doc.new()) == .Codex
-        assert detect_agent(.None, std.json.Doc.parse(r#"{"hook_event_name":"PreToolUse"}"#)?) == .Claude
+        assert detect_agent(.None, blood_hooks.json.Document.new()) == .Codex
+        assert detect_agent(.None, blood_hooks.json.Document.parse(r#"{"hook_event_name":"PreToolUse"}"#)?) == .Claude
     }
 }
 

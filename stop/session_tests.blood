@@ -13,10 +13,9 @@ test "utc timestamps become unix milliseconds" {
 }
 
 priv fn read_all(text: str) -> (SessionWork, bool, u64) {
-    let work = SessionWork { edited: Set.new(), commands: [] }
-    let reader = TranscriptReader { recognised: false, pending: Map.new() }
-    let entry = std.json.Doc.new()
-    let _ = read_complete_lines(mut work, mut reader, mut entry, "$text\n", 0)
+    let work = SessionWork { edited: [], commands: [] }
+    let reader = TranscriptReader { recognised: false, pending: [] }
+    let _ = read_complete_lines(mut work, mut reader, "$text\n", 0)
     let pending = reader.pending.len()
     (work, reader.recognised, pending)
 }
@@ -76,7 +75,7 @@ test "a transcript is read whole across chunks" {
         let edit = "{\"type\":\"assistant\",\"timestamp\":\"2024-03-01T00:00:00Z\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"Write\",\"input\":{\"content\":\"$filler\",\"file_path\":\"/r/a.py\"}}]}}\n"
         let done = "{\"type\":\"user\",\"timestamp\":\"2024-03-01T00:00:01Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\"}]}}"
         std.sys.write_text("/log.jsonl", "$edit$done")?
-        let work = SessionWork { edited: Set.new(), commands: [] }
+        let work = SessionWork { edited: [], commands: [] }
         assert read_transcript(mut work, "/log.jsonl")
         assert work.edited.contains("/r/a.py")
         assert !read_transcript(mut work, "/missing.jsonl")

@@ -3,7 +3,7 @@ namespace blood_hooks
 priv const BLOCKED: u8 = 2
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, blood_hooks.host.Owner.Live, blood_hooks.host.OwnerCalls } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, blood_hooks.host.Owner.Live, blood_hooks.host.OwnerCalls, blood_hooks.host.Children.Live, blood_hooks.host.ProcessCalls } {
         run(std.os.args())
     }
 }
@@ -18,7 +18,7 @@ priv struct Options {
 @derive(Show)
 priv struct BadUsage { priv message: str }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner } {
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, blood_hooks.host.Owner, blood_hooks.host.Children } {
     if args.len() == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         print_usage()
         return 0
@@ -29,17 +29,11 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, s
         return BLOCKED
     }
     match args[options.subcommand] {
-        "pre-tool" => {
+        "pre-tool" | "stop-check" => {
             let rules = try { blood_hooks.safety.Rules.load(options.config)? } catch {
                 blood_hooks.safety.BadRules { message } => return refuse(message)
             }
-            pre_tool(options.agent, rules)
-        }
-        "stop-check" => {
-            let rules = try { blood_hooks.safety.Rules.load(options.config)? } catch {
-                blood_hooks.safety.BadRules { message } => return refuse(message)
-            }
-            blood_hooks.stop.run(options.agent, rules)
+            if args[options.subcommand] == "pre-tool" { pre_tool(options.agent, rules) } else { blood_hooks.stop.run(options.agent, rules) }
         }
         "context-left" => blood_hooks.context_left.run(),
         "issue" => blood_hooks.issues.run(args[options.subcommand + 1..args.len()]),
@@ -79,25 +73,17 @@ priv fn read_options(args: [str]) -> Options fails { BadUsage } {
 
 /// Input that cannot be read is denied, never let through.
 priv fn pre_tool(agent: Option<blood_hooks.event.Agent>, rules: blood_hooks.safety.Rules) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, blood_hooks.host.Owner } {
-    try {
-        let payload = blood_hooks.event.read_payload()?
-        let event = blood_hooks.event.normalize(agent, "PreToolUse", payload)
-        answer(event, decide(event, rules), rules)
-    } catch {
-        blood_hooks.event.BadPayload { message } => {
-            let event = blood_hooks.event.normalize(agent, "PreToolUse", std.json.Doc.new())
-            answer(event, .Deny { reason: message.clone() }, rules)
-        }
-    }
+    let received = try { blood_hooks.event.read_payload()? }
+    let refusal: Option<blood_hooks.event.Decision> = .None
+    if received is .Err(problem) { refusal = .Some(.Deny { reason: problem.message.clone() }) }
+    let event = blood_hooks.event.normalize(agent, "PreToolUse", received.ok() ?? blood_hooks.json.Document.new())
+    let decision = refusal ?? decide(event, rules)
+    blood_hooks.safety.record_decision(event, decision, rules)
+    blood_hooks.event.emit(event, decision, rules.ask_allows())
 }
 
 priv fn decide(event: blood_hooks.event.Event, rules: blood_hooks.safety.Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
     blood_hooks.wait.check(event) ?? blood_hooks.commit_credit.check(event) ?? blood_hooks.safety.evaluate(event, rules)
-}
-
-priv fn answer(event: blood_hooks.event.Event, decision: blood_hooks.event.Decision, rules: blood_hooks.safety.Rules) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, blood_hooks.host.Owner } {
-    blood_hooks.safety.record_decision(event, decision, rules)
-    blood_hooks.event.emit(event, decision, rules.ask_allows())
 }
 
 priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {

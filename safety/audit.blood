@@ -5,31 +5,36 @@ pub fn append_audit(log_path: str, line: str) needs { std.sys.Fs, std.sys.Env, b
     let _ = blood_hooks.host.append_private_lines(expand_tilde(log_path), [line.clone()])
 }
 
-priv struct Verdict { label: str, detail: Option<str> }
-
 pub fn record_decision(event: blood_hooks.event.Event, decision: blood_hooks.event.Decision, rules: Rules) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, blood_hooks.host.Owner } {
     let .Some(log_path) = rules.audit_log else { return }
     if log_path.is_empty() { return }
-    let verdict = match decision {
-        .Allow => Verdict { label: "allow", detail: .None },
-        .Deny { reason } => Verdict { label: "deny", detail: .Some(logged_reason(reason, rules)) },
-        .Ask { reason } => Verdict { label: "ask", detail: .Some(logged_reason(reason, rules)) },
-        .Rewrite { .. } => Verdict { label: "rewrite", detail: .Some("self-match pattern bracketed") },
-    }
-    let command = if rules.audit_log_commands { event.command.clone() } else { command_name(event.command) }
-    let line = std.json.Writer.new()
+    let line = blood_hooks.json.Writer.new()
     line.begin_object()
-    line.field("ts", std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / NANOS_PER_SECOND)
+    line.key("ts")
+    line.number(std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / NANOS_PER_SECOND)
     line.field("agent", event.agent.label())
-    line.field("session", event.session_id)
+    line.key("session")
+    line.optional_text(event.session_id)
     line.field("event", event.event_name)
     line.field("tool", event.tool_name)
-    line.field("decision", verdict.label)
-    line.field("detail", verdict.detail)
-    line.field("cmd", command)
-    line.field("path", event.file_paths.get_cloned(0))
+    match decision {
+        .Allow => write_verdict(mut line, "allow", .None),
+        .Deny { reason } => write_verdict(mut line, "deny", .Some(logged_reason(reason, rules))),
+        .Ask { reason } => write_verdict(mut line, "ask", .Some(logged_reason(reason, rules))),
+        .Rewrite { .. } => write_verdict(mut line, "rewrite", .Some("self-match pattern bracketed")),
+    }
+    line.key("cmd")
+    if rules.audit_log_commands { line.optional_text(event.command) } else { line.optional_text(command_name(event.command)) }
+    line.key("path")
+    line.optional_text(event.file_paths.get_cloned(0))
     line.end_object()
     append_audit(log_path, line.finish())
+}
+
+priv fn write_verdict(mut line: blood_hooks.json.Writer, decision: str, detail: Option<str>) {
+    line.field("decision", decision)
+    line.key("detail")
+    line.optional_text(detail)
 }
 
 priv const NANOS_PER_SECOND: u64 = 1_000_000_000
@@ -38,28 +43,39 @@ priv fn logged_reason(reason: str, rules: Rules) -> str {
     if rules.audit_log_commands { reason.clone() } else { reason_category(reason) }
 }
 
+/// Phrases of our own reasons and what each says a reason is about. The first that fits counts.
+priv const CATEGORIES: [(str, str); 23] = [
+    (".env", "protected_path"),
+    ("credential/key", "protected_path"),
+    ("Protected path", "protected_path"),
+    ("protected file", "protected_path"),
+    ("private key", "secret_in_content"),
+    ("API key", "secret_in_content"),
+    ("Access Key", "secret_in_content"),
+    ("token", "secret_in_content"),
+    ("Custom", "custom_rule"),
+    ("custom", "custom_rule"),
+    ("pkill -f", "self_match_unrewritable"),
+    ("credits an AI agent", "commit_credit"),
+    ("git ", "git_safety"),
+    ("Force-push", "git_safety"),
+    ("recursive rm", "destructive_rm"),
+    ("block device", "destructive_disk"),
+    ("Formatting", "destructive_disk"),
+    ("formatting", "destructive_disk"),
+    ("Piping remote download", "remote_shell_pipe"),
+    ("foreground `sleep", "foreground_wait"),
+    ("nesting exceeded", "nesting_depth_exceeded"),
+    ("publish", "package_publish"),
+    ("", "policy_triggered"),
+]
+
 /// What a reason is about, without the paths and commands it quotes.
 priv fn reason_category(reason: str) -> str {
-    if mentions(reason, [".env", "credential/key", "Protected path", "protected file"]) { return "protected_path" }
-    if mentions(reason, ["private key", "API key", "Access Key", "token"]) { return "secret_in_content" }
-    if mentions(reason, ["Custom", "custom"]) { return "custom_rule" }
-    if reason.contains("pkill -f") { return "self_match_unrewritable" }
-    if reason.contains("credits an AI agent") { return "commit_credit" }
-    if mentions(reason, ["git ", "Force-push"]) { return "git_safety" }
-    if reason.contains("recursive rm") { return "destructive_rm" }
-    if reason.contains("block device") || std.text.ascii_lower_str(reason).contains("formatting") { return "destructive_disk" }
-    if reason.contains("Piping remote download") { return "remote_shell_pipe" }
-    if reason.contains("foreground `sleep") { return "foreground_wait" }
-    if reason.contains("nesting exceeded") { return "nesting_depth_exceeded" }
-    if reason.contains("publish") { return "package_publish" }
-    "policy_triggered"
-}
-
-priv fn mentions(reason: str, phrases: [str]) -> bool {
-    for phrase in phrases {
-        if reason.contains(phrase) { return true }
+    for entry in CATEGORIES {
+        if reason.contains(entry.0) { return entry.1.clone() }
     }
-    false
+    ""
 }
 
 /// The program the first command runs, without its arguments.

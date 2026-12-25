@@ -1,0 +1,156 @@
+namespace blood_hooks.json
+
+priv fn problem_of(text: [u8]) -> Option<Problem> {
+    try {
+        let _ = parse(text)?
+        .None
+    } catch { Malformed { problem, .. } => .Some(problem) }
+}
+
+priv fn nested(depth: u64) -> str { "${"[".repeat(depth)}${"]".repeat(depth)}" }
+
+priv fn bool_at(root: Node, key: str) -> Option<bool> { root.get(key)?.as_bool() }
+
+priv fn fourth(array: Node) -> Option<u64> { array.at(3)?.get("four")?.as_u64() }
+
+test "accepts every kind of value with spaces around it" {
+    for text in ["null", " true ", "\t-0\n", "[]", "{ }", "\"\"", "[1 , {\"a\" : [ ]}]", "1.5e+3", "0E-0"] {
+        assert problem_of(text) is .None
+    }
+}
+
+test "refuses text that is not JSON" {
+    for text in [
+        "", " ", "nul", "truefalse", "{} {}", "[1,]", "[,1]", "{\"a\"}", "{\"a\":1,}", "{a:1}", "{1:1}", "[1}", "[", "{\"a\":",
+        "01", "-", "+1", ".5", "1.", "1e", "1e+", "0x1", "NaN", "'a'", "\"a", "\"\\\"", "\"\\x\"", "\"\\u12g4\"", "\"a\nb\"", "\u{feff}1",
+        "\"\\ud800\"", "\"\\udc00\"", "\"\\ud800\\u0041\"", "\"\\ud800x\"", "1\u{a0}",
+    ] {
+        assert problem_of(text) == .Some(.Syntax)
+    }
+    assert problem_of([0x22, 0xff, 0x22]) == .Some(.NotUtf8)
+    assert problem_of([0x22, 0xed, 0xa0, 0x80, 0x22]) == .Some(.NotUtf8)
+}
+
+test "allows 127 levels and no more" {
+    assert problem_of(nested(127)) is .None
+    assert problem_of(nested(128)) == .Some(.TooDeep)
+}
+
+test "refuses numbers too large for a float" {
+    for text in ["1e308", "179769313486231570000e285", "0e999999999999", "1e-999999999999"] { assert problem_of(text) is .None }
+    for text in ["1e309", "2e308", "-1e400", "1e999999999999", "18446744073709551615e289"] { assert problem_of(text) == .Some(.NumberTooLarge) }
+}
+
+test "looks up keys, telling null from absent" {
+    let document = Document.parse(r#"{"a":1,"n":null,"\u0061b":"x","a":{"b":[true,"}",3]}}"#)?
+    let root = document.root()
+    let last = root.get("a")
+    assert last is .Some(_)
+    if last is .Some(found) {
+        assert found.to_compact() == r#"{"b":[true,"}",3]}"#
+        assert found.is_object() && !found.is_array()
+    }
+    assert root.text_at("ab") == .Some("x")
+    if root.get("n") is .Some(found) { assert found.is_null() && found.kind() == .Null } else { assert false }
+    assert root.get("b") is .None
+    assert root.get("") is .None
+    if root.first_of(["none", "ab", "a"]) is .Some(found) { assert found.is_text("x") } else { assert false }
+    assert root.repeats(["b", "a"]) && !root.repeats(["n", "ab"])
+    assert root.has_only(["a", "ab", "n"]) && !root.has_only(["a", "ab"])
+}
+
+test "a table answers like the object it came from" {
+    let root = parse(r#"{"a":1,"b":"x","\u0061":"y","n":null}"#)?
+    let table = root.to_table()
+    assert table.first_text(["none", "a", "b"]) == .Some("y")
+    assert table.first_text(["n", "b"]) is .None
+    assert table.first_of(["n"]) is .Some(_)
+    assert table.first_of([]) is .None
+    let of_array = parse("[1]")?.to_table()
+    assert of_array.first_of(["a"]) is .None
+}
+
+test "a new document is an empty object" {
+    let document = Document.new()
+    assert document.root().is_object()
+    let members = document.root().members()
+    assert members.next(document.root()) is .None
+}
+
+test "walks arrays" {
+    let array = parse(r#"[1, "two" ,[3],{"four":4}]"#)?
+    assert fourth(array) == .Some(4)
+    assert array.at(4) is .None
+    assert array.get("four") is .None
+    assert parse("7")?.at(0) is .None
+    assert parse(r#"["a","\n"]"#)?.as_texts() == .Some(["a", "\n"])
+    assert parse(r#"["a",1]"#)?.as_texts() is .None
+    assert parse("null")?.as_texts() is .None
+}
+
+test "unescapes strings" {
+    let text = parse(r#""\"\\\/\b\f\n\r\t\u0041\u00e9\u20AC\ud83d\ude00 é \u0000""#)?
+    assert text.as_str() == .Some("\"\\/\x08\x0c\n\r\tAé€😀 é \x00")
+    assert parse(r#""a\u0062c""#)?.is_text("abc")
+    assert !parse(r#""a\u0062c""#)?.is_text("a\\u0062c")
+    assert !parse("[1]")?.is_text("1") && !parse("{}")?.is_text("")
+    assert parse("1")?.as_str() is .None
+}
+
+test "reads whole numbers that fit" {
+    assert parse("18446744073709551615")?.as_u64() == .Some(std.u64.MAX)
+    assert parse("18446744073709551616")?.as_u64() is .None
+    assert parse("-9223372036854775808")?.as_i64() == .Some(std.i64.MIN)
+    assert parse("-9223372036854775809")?.as_i64() is .None
+    assert parse("9223372036854775808")?.as_i64() is .None
+    for text in ["1.0", "1e2", "-1", "\"1\"", "-0"] { assert parse(text)?.as_u64() is .None }
+    assert parse("-0")?.as_i64() is .None
+    assert parse("-2.5e1")?.as_f64() == .Some(-25.0)
+}
+
+test "reads booleans" {
+    let root = parse(r#"{"t":true,"f":false,"s":"true"}"#)?
+    assert root.is_true_at("t") && !root.is_true_at("f") && !root.is_true_at("s") && !root.is_true_at("none")
+    assert bool_at(root, "f") == .Some(false)
+    assert bool_at(root, "s") is .None
+}
+
+test "writes nested values" {
+    let writer = Writer.new()
+    writer.begin_object()
+    writer.key("text")
+    writer.text("a\"b\\c\n\r\t\x08\x0c\x00\x1f\x7fé")
+    writer.key("list")
+    writer.begin_array()
+    writer.number(1)
+    writer.flag(false)
+    writer.begin_object()
+    writer.end_object()
+    writer.optional_text(.None)
+    writer.end_array()
+    writer.key("raw")
+    writer.raw("[1]")
+    writer.end_object()
+    assert writer.finish() == "{\"text\":\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0000\\u001f\x7fé\",\"list\":[1,false,{},null],\"raw\":[1]}"
+}
+
+test "writes the layout of serde_json's pretty printer" {
+    let writer = Writer.new_pretty()
+    writer.begin_object()
+    writer.key("a")
+    writer.number(1)
+    writer.key("b")
+    writer.begin_array()
+    writer.text("x")
+    writer.text(":")
+    writer.end_array()
+    writer.key("c")
+    writer.begin_array()
+    writer.end_array()
+    writer.end_object()
+    assert writer.finish() == "{\n  \"a\": 1,\n  \"b\": [\n    \"x\",\n    \":\"\n  ],\n  \"c\": []\n}"
+}
+
+test "makes values compact" {
+    assert parse(r#" { "a b" : [ 1 , "\u00e9\/ x" ] } "#)?.to_compact() == r#"{"a b":[1,"é/ x"]}"#
+}

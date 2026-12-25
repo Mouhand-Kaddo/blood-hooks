@@ -1,0 +1,608 @@
+namespace blood_hooks.json
+
+@derive(Copy, Eq, Show)
+pub enum Problem { NotUtf8, Syntax, TooDeep, NumberTooLarge }
+
+/// Why text is not JSON, and the byte where that showed.
+@derive(Copy, Eq, Show)
+pub struct Malformed { pub problem: Problem, pub at: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, Bool, Number, Text, Array, Object }
+
+/// One value inside text that `parse` accepted. Reading it scans that text and copies nothing.
+@derive(Copy)
+pub struct Node { priv raw: [u8] }
+
+@derive(Copy)
+pub struct Member { pub key: Node, pub value: Node }
+
+/// A place among the values of an array: `while items.next(node) is .Some(item)`.
+@derive(Copy)
+pub struct Items { priv at: u64 }
+
+/// A place among the members of an object, repeated keys included: `while members.next(node) is .Some(member)`.
+@derive(Copy)
+pub struct Members { priv at: u64 }
+
+/// JSON text and its owner. `Document.new()` is an empty object.
+pub struct Document { priv text: std.bytes.Bytes }
+
+priv const DEEPEST_NESTING: u64 = 127
+
+/// Accepts exactly the text `serde_json` accepts as one value.
+pub fn parse(text: [u8]) -> Node from { text } fails { Malformed } {
+    try { std.bytes.validate_utf8(text)? } catch { std.Malformed { .. } => fail Malformed { problem: .NotUtf8, at: 0 } }
+    let start: u64 = 0
+    skip_spaces(text, mut start)
+    let end = start
+    check_value(text, mut end, 0)?
+    let after = end
+    skip_spaces(text, mut after)
+    if after != text.len { fail Malformed { problem: .Syntax, at: after } }
+    Node { raw: text[start..end] }
+}
+
+pub fn Document.new() -> Document { Document { text: std.bytes.Bytes.new() } }
+
+/// Checks `text` and keeps it.
+pub fn Document.from_bytes(move text: std.bytes.Bytes) -> Document fails { Malformed } {
+    let _ = parse(text)?
+    Document { text }
+}
+
+/// Checks `text` and keeps a copy of it.
+pub fn Document.parse(text: [u8]) -> Document fails { Malformed } {
+    let copy = std.bytes.Bytes.with_capacity(text.len)
+    copy.push_bytes(text)
+    Document.from_bytes(move copy)?
+}
+
+pub fn Document.root(document: Document) -> Node from { document } {
+    let text = document.text.view_of()
+    if text.len == 0 { return Node { raw: "{}" } }
+    let at: u64 = 0
+    next_node(text, mut at) ?? Node { raw: "{}" }
+}
+
+pub fn Node.null() -> Node { Node { raw: "null" } }
+
+pub fn Node.kind(node: Node) -> Kind {
+    match byte_at(node.raw, 0) {
+        '{' => .Object,
+        '[' => .Array,
+        '"' => .Text,
+        't' | 'f' => .Bool,
+        'n' => .Null,
+        _ => .Number,
+    }
+}
+
+pub fn Node.is_object(node: Node) -> bool { byte_at(node.raw, 0) == '{' }
+pub fn Node.is_array(node: Node) -> bool { byte_at(node.raw, 0) == '[' }
+pub fn Node.is_null(node: Node) -> bool { byte_at(node.raw, 0) == 'n' }
+
+/// The value as it stands in the text.
+pub fn Node.raw_bytes(node: Node) -> [u8] from { node } { node.raw }
+
+pub fn Node.items(_node: Node) -> Items { Items { at: 0 } }
+pub fn Node.members(_node: Node) -> Members { Members { at: 0 } }
+
+/// The next value of the array `node`; nothing for any other value.
+pub fn Items.next(mut items: Items, node: Node) -> Option<Node> from { node } { next_node(inside(node.raw, '['), mut items.at) }
+
+/// The next member of the object `node`; nothing for any other value.
+pub fn Members.next(mut members: Members, node: Node) -> Option<Member> from { node } {
+    let text = inside(node.raw, '{')
+    let key = next_node(text, mut members.at)?
+    let value = next_node(text, mut members.at)?
+    .Some(Member { key, value })
+}
+
+/// The value under `key`, `null` included; `.None` when absent or when this is no object. The last of repeated keys counts.
+pub fn Node.get(node: Node, key: str) -> Option<Node> from { node } {
+    let found: Option<Node> = .None
+    let members = node.members()
+    while members.next(node) is .Some(member) {
+        if member.key.is_text(key) { found = .Some(member.value) }
+    }
+    found
+}
+
+/// The value under the first of `keys` that is there, `null` included.
+pub fn Node.first_of(node: Node, keys: [str]) -> Option<Node> from { node } {
+    let choice = Choice { value: .None, candidates: keys.len }
+    let members = node.members()
+    while members.next(node) is .Some(member) { choice.consider(member, keys) }
+    choice.value
+}
+
+/// The best value for a list of keys so far. Only the first `candidates` keys can still replace it.
+@derive(Copy)
+priv struct Choice { priv value: Option<Node>, priv candidates: u64 }
+
+priv fn Choice.consider(mut choice: Choice, member: Member, keys: [str]) {
+    for i in 0..std.num.min(choice.candidates, keys.len) {
+        if member.key.is_text(keys[i]) {
+            choice.value = .Some(member.value)
+            choice.candidates = i + 1
+            return
+        }
+    }
+}
+
+/// The members of an object, found once. Worth it for several lookups in an object with long values.
+pub struct Table { priv members: Vec<Member> }
+
+pub fn Node.to_table(node: Node) -> Table from { node } {
+    let found: Vec<Member> = []
+    let members = node.members()
+    while members.next(node) is .Some(member) { found.push(member) }
+    Table { members: found }
+}
+
+/// Like `Node.first_of`.
+pub fn Table.first_of(table: Table, keys: [str]) -> Option<Node> from { table } {
+    let choice = Choice { value: .None, candidates: keys.len }
+    for member in table.members { choice.consider(member, keys) }
+    choice.value
+}
+
+/// Like `Node.first_text`.
+pub fn Table.first_text(table: Table, keys: [str]) -> Option<str> { table.first_of(keys)?.as_str() }
+
+pub fn Node.at(node: Node, index: u64) -> Option<Node> from { node } {
+    let items = node.items()
+    for _ in 0..index { let _ = items.next(node)? }
+    items.next(node)
+}
+
+/// Whether every key is one of `keys`.
+pub fn Node.has_only(node: Node, keys: [str]) -> bool {
+    let members = node.members()
+    while members.next(node) is .Some(member) {
+        let known = false
+        for key in keys { known = known || member.key.is_text(key) }
+        if !known { return false }
+    }
+    true
+}
+
+/// Whether any of `keys` occurs more than once, which `serde` refuses when it reads a struct.
+pub fn Node.repeats(node: Node, keys: [str]) -> bool {
+    for key in keys {
+        let count: u64 = 0
+        let members = node.members()
+        while members.next(node) is .Some(member) {
+            if member.key.is_text(key) { count += 1 }
+        }
+        if count > 1 { return true }
+    }
+    false
+}
+
+/// Whether this is the string `wanted`.
+pub fn Node.is_text(node: Node, wanted: str) -> bool {
+    let quoted = inside(node.raw, '"')
+    let expected: [u8] = wanted
+    if quoted.len < expected.len { return false }
+    if expected.len > 0 && quoted[0] != expected[0] && quoted[0] != '\\' { return false }
+    if std.bytes.find_byte(quoted, 0, quoted.len, '\\') == quoted.len { return byte_at(node.raw, 0) == '"' && quoted == expected }
+    let unescaped = std.bytes.Bytes.new()
+    push_unescaped(mut unescaped, quoted)
+    unescaped.view_of() == expected
+}
+
+/// The string this holds, unescaped.
+pub fn Node.as_str(node: Node) -> Option<str> {
+    if byte_at(node.raw, 0) != '"' { return .None }
+    let text = std.bytes.Bytes.new()
+    push_unescaped(mut text, inside(node.raw, '"'))
+    try { .Some(text.into_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn Node.as_bool(node: Node) -> Option<bool> {
+    match byte_at(node.raw, 0) {
+        't' => .Some(true),
+        'f' => .Some(false),
+        _ => .None,
+    }
+}
+
+/// The number when it is written as a whole number from zero up and fits.
+pub fn Node.as_u64(node: Node) -> Option<u64> { whole_number(node.raw) }
+
+/// The number when it is written as a whole number and fits.
+pub fn Node.as_i64(node: Node) -> Option<i64> {
+    if byte_at(node.raw, 0) != '-' {
+        let count = whole_number(node.raw)?
+        return if count <= std.i64.MAX.to_u64() { .Some(count.to_i64()) } else { .None }
+    }
+    let size = whole_number(node.raw[1..node.raw.len])?
+    if size == 0 || size > std.i64.MAX.to_u64() + 1 { return .None }
+    .Some(-(size - 1).to_i64() - 1)
+}
+
+pub fn Node.as_f64(node: Node) -> Option<f64> {
+    if node.kind() is .Number { blood_hooks.decimal.parse_f64(node.raw) } else { .None }
+}
+
+/// Every string of an array; `.None` when this is no array or holds anything else.
+pub fn Node.as_texts(node: Node) -> Option<Vec<str>> {
+    if !node.is_array() { return .None }
+    let texts: Vec<str> = []
+    let items = node.items()
+    while items.next(node) is .Some(item) { texts.push(item.as_str()?) }
+    .Some(texts)
+}
+
+/// The string under `key`.
+pub fn Node.text_at(node: Node, key: str) -> Option<str> { node.get(key)?.as_str() }
+
+/// The string under the first of `keys` that is there; `.None` when that holds anything else.
+pub fn Node.first_text(node: Node, keys: [str]) -> Option<str> { node.first_of(keys)?.as_str() }
+
+/// Whether `true` stands under `key`.
+pub fn Node.is_true_at(node: Node, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    byte_at(value.raw, 0) == 't'
+}
+
+/// The value with no spaces between its parts and strings escaped the way `push_text` does.
+pub fn Node.to_compact(node: Node) -> str {
+    let out = std.bytes.Bytes.with_capacity(node.raw.len)
+    let at: u64 = 0
+    while at < node.raw.len {
+        let start = at
+        at += 1
+        if is_space(node.raw[start]) { continue }
+        if node.raw[start] != '"' {
+            out.push_byte(node.raw[start])
+            continue
+        }
+        at = string_end(node.raw, start)
+        push_text(mut out, Node { raw: node.raw[start..at] }.as_str() ?? "")
+    }
+    out.into_str_lossy()
+}
+
+/// Writes JSON text. Commas come by themselves; `pretty` puts each member and item on its own line, as `serde_json` does.
+pub struct Writer { priv out: std.bytes.Bytes, priv pretty: bool, priv depth: u64 }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new(), pretty: false, depth: 0 } }
+pub fn Writer.new_pretty() -> Writer { Writer { pretty: true, ..Writer.new() } }
+
+pub fn Writer.begin_object(mut writer: Writer) { writer.open('{') }
+pub fn Writer.end_object(mut writer: Writer) { writer.close('}') }
+pub fn Writer.begin_array(mut writer: Writer) { writer.open('[') }
+pub fn Writer.end_array(mut writer: Writer) { writer.close(']') }
+
+pub fn Writer.key(mut writer: Writer, name: str) {
+    writer.text(name)
+    writer.out.push_byte(':')
+}
+
+/// Writes a key as it stands in the text it came from.
+pub fn Writer.raw_key(mut writer: Writer, key: Node) {
+    writer.raw(key.raw)
+    writer.out.push_byte(':')
+}
+
+/// Writes `name` with a string under it.
+pub fn Writer.field(mut writer: Writer, name: str, text: str) {
+    writer.key(name)
+    writer.text(text)
+}
+
+pub fn Writer.text(mut writer: Writer, text: str) {
+    writer.separate()
+    push_text(mut writer.out, text)
+}
+
+/// Writes a string, or `null`.
+pub fn Writer.optional_text(mut writer: Writer, text: Option<str>) {
+    if text is .Some(found) { writer.text(found) } else { writer.raw("null") }
+}
+
+pub fn Writer.number(mut writer: Writer, number: u64) {
+    writer.separate()
+    writer.out.push_u64(number)
+}
+
+pub fn Writer.flag(mut writer: Writer, flag: bool) { writer.raw(if flag { "true" } else { "false" }) }
+
+/// Writes text that is a JSON value already.
+pub fn Writer.raw(mut writer: Writer, value: [u8]) {
+    writer.separate()
+    writer.out.push_bytes(value)
+}
+
+pub fn Writer.finish(move writer: Writer) -> str { writer.out.into_str_lossy() }
+
+priv fn Writer.open(mut writer: Writer, bracket: u8) {
+    writer.separate()
+    writer.out.push_byte(bracket)
+    writer.depth += 1
+}
+
+priv fn Writer.close(mut writer: Writer, bracket: u8) {
+    writer.depth = writer.depth.saturating_sub(1)
+    if !is_opening(last_byte(writer.out)) { writer.break_line() }
+    writer.out.push_byte(bracket)
+}
+
+priv fn Writer.separate(mut writer: Writer) {
+    match last_byte(writer.out) {
+        0 => return,
+        ':' => {
+            if writer.pretty { writer.out.push_byte(' ') }
+            return
+        }
+        '{' | '[' => {}
+        _ => writer.out.push_byte(','),
+    }
+    writer.break_line()
+}
+
+priv fn Writer.break_line(mut writer: Writer) {
+    if !writer.pretty { return }
+    writer.out.push_byte('\n')
+    for _ in 0..writer.depth { writer.out.push_str("  ") }
+}
+
+priv fn last_byte(text: [u8]) -> u8 { if text.len == 0 { 0 } else { text[text.len - 1] } }
+
+priv fn is_opening(byte: u8) -> bool { byte == '{' || byte == '[' }
+
+/// Appends `text` as a JSON string.
+pub fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    let at: u64 = 0
+    while true {
+        let stop = find_special(text, at)
+        out.push_bytes(text[at..stop])
+        if stop == text.len { break }
+        push_escape(mut out, text[stop])
+        at = stop + 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, byte: u8) {
+    let short: u8 = match byte {
+        '\n' => 'n',
+        '\t' => 't',
+        '\r' => 'r',
+        8 => 'b',
+        12 => 'f',
+        '"' | '\\' => byte,
+        _ => 0,
+    }
+    out.push_byte('\\')
+    if short != 0 {
+        out.push_byte(short)
+        return
+    }
+    out.push_str(if byte < 16 { "u000" } else { "u001" })
+    let low = byte & 15
+    out.push_byte(if low < 10 { '0' + low } else { 'a' - 10 + low })
+}
+
+priv fn push_unescaped(mut out: std.bytes.Bytes, quoted: [u8]) {
+    out.reserve(quoted.len)
+    let at: u64 = 0
+    while true {
+        let stop = find_special(quoted, at)
+        out.push_bytes(quoted[at..stop])
+        if stop + 1 >= quoted.len { return }
+        at = stop + 2
+        match quoted[stop + 1] {
+            'n' => out.push_byte('\n'),
+            't' => out.push_byte('\t'),
+            'r' => out.push_byte('\r'),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'u' => push_scalar(mut out, quoted, mut at),
+            other => out.push_byte(other),
+        }
+    }
+}
+
+/// Appends the character whose hex digits start at `at`, taking a second escape when it is half of a pair.
+priv fn push_scalar(mut out: std.bytes.Bytes, quoted: [u8], mut at: u64) {
+    let unit = hex4(quoted, at) ?? 0
+    at += 4
+    if is_high_half(unit) {
+        let low = hex4(quoted, at + 2) ?? 0
+        at += 6
+        unit = 0x10000 + ((unit & 0x3ff) << 10 | low & 0x3ff)
+    }
+    at = std.num.min(at, quoted.len)
+    let _ = out.push_scalar(unit)
+}
+
+priv fn is_high_half(unit: u32) -> bool { unit >= 0xd800 && unit < 0xdc00 }
+
+priv fn hex4(text: [u8], at: u64) -> Option<u32> {
+    let value: u32 = 0
+    for i in 0..4 {
+        let byte = byte_at(text, at + i)
+        let lower = byte | 0x20
+        let digit = if is_digit(byte) { byte - '0' } else if lower >= 'a' && lower <= 'f' { lower - 'a' + 10 } else { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+priv fn whole_number(digits: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let number = blood_hooks.decimal.scan(digits, mut at, false)?
+    if number.exponent != 0 { return .None }
+    for byte in digits {
+        if !is_digit(byte) { return .None }
+    }
+    .Some(number.significand)
+}
+
+/// What stands between the brackets or quotes of `raw` when it opens with `opening`, else nothing.
+priv fn inside(raw: [u8], opening: u8) -> [u8] from { raw } {
+    if raw.len < 2 || raw[0] != opening { return raw[0..0] }
+    raw[1..raw.len - 1]
+}
+
+/// The next value of accepted text after spaces, commas and colons.
+priv fn next_node(text: [u8], mut at: u64) -> Option<Node> from { text } {
+    while at < text.len && (is_space(text[at]) || text[at] == ',' || text[at] == ':') { at += 1 }
+    if at >= text.len { return .None }
+    let start = at
+    at = value_end(text, start)
+    .Some(Node { raw: text[start..at] })
+}
+
+/// Where the value that starts at `start` ends.
+priv fn value_end(text: [u8], start: u64) -> u64 {
+    let depth: u64 = 0
+    let at = start
+    while at < text.len {
+        match text[at] {
+            '"' => {
+                at = string_end(text, at)
+                if depth == 0 { return at }
+                continue
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                if depth <= 1 { return at + 1 }
+                depth -= 1
+            }
+            ',' | ' ' | '\n' | '\r' | '\t' if depth == 0 => return at,
+            _ => {}
+        }
+        at += 1
+    }
+    at
+}
+
+/// Where the string that opens at `start` ends, past its closing quote.
+priv fn string_end(text: [u8], start: u64) -> u64 {
+    let stop = find_special(text, start + 1)
+    while byte_at(text, stop) == '\\' { stop = find_special(text, stop + 2) }
+    std.num.min(stop + 1, text.len)
+}
+
+priv const EACH_BYTE: u64 = 0x0101010101010101
+priv const HIGH_BITS: u64 = 0x8080808080808080
+
+/// The first quote, backslash or control character from `from` on, or the end. Looks at eight bytes at a time.
+@overflow(wrap)
+@inline(never)
+priv fn find_special(text: [u8], from: u64) -> u64 {
+    let at = from
+    while text.len >= 8 && at <= text.len - 8 {
+        let word = std.bytes.load_u64_le(text, at)
+        let quotes = word ^ (EACH_BYTE * 0x22)
+        let slashes = word ^ (EACH_BYTE * 0x5c)
+        let hits = ((word - EACH_BYTE * 0x20) & ~word | (quotes - EACH_BYTE) & ~quotes | (slashes - EACH_BYTE) & ~slashes) & HIGH_BITS
+        if hits != 0 { return at + std.u64.trailing_zeros(hits) / 8 }
+        at += 8
+    }
+    while at < text.len && text[at] >= 0x20 && text[at] != '"' && text[at] != '\\' { at += 1 }
+    at
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t' }
+
+priv fn is_digit(byte: u8) -> bool { blood_hooks.decimal.is_digit(byte) }
+
+priv fn byte_at(text: [u8], at: u64) -> u8 { blood_hooks.decimal.byte_at(text, at) }
+
+priv fn skip_spaces(text: [u8], mut at: u64) {
+    while at < text.len && is_space(text[at]) { at += 1 }
+}
+
+priv fn check_value(text: [u8], mut at: u64, depth: u64) fails { Malformed } {
+    match byte_at(text, at) {
+        '"' => check_string(text, mut at)?,
+        '{' | '[' => check_container(text, mut at, depth)?,
+        't' => check_word(text, mut at, "true")?,
+        'f' => check_word(text, mut at, "false")?,
+        'n' => check_word(text, mut at, "null")?,
+        _ => check_number(text, mut at)?,
+    }
+}
+
+priv fn check_container(text: [u8], mut at: u64, depth: u64) fails { Malformed } {
+    if depth == DEEPEST_NESTING { fail Malformed { problem: .TooDeep, at } }
+    let named = byte_at(text, at) == '{'
+    let closing: u8 = if named { '}' } else { ']' }
+    at += 1
+    skip_spaces(text, mut at)
+    if byte_at(text, at) == closing {
+        at += 1
+        return
+    }
+    while true {
+        if named {
+            check_string(text, mut at)?
+            skip_spaces(text, mut at)
+            check_word(text, mut at, ":")?
+            skip_spaces(text, mut at)
+        }
+        check_value(text, mut at, depth + 1)?
+        skip_spaces(text, mut at)
+        if byte_at(text, at) == closing {
+            at += 1
+            return
+        }
+        check_word(text, mut at, ",")?
+        skip_spaces(text, mut at)
+    }
+}
+
+priv fn check_word(text: [u8], mut at: u64, word: [u8]) fails { Malformed } {
+    for i in 0..word.len {
+        if byte_at(text, at + i) != word[i] { fail Malformed { problem: .Syntax, at: at + i } }
+    }
+    at += word.len
+}
+
+priv fn check_string(text: [u8], mut at: u64) fails { Malformed } {
+    check_word(text, mut at, "\"")?
+    while true {
+        at = find_special(text, at)
+        match byte_at(text, at) {
+            '"' => {
+                at += 1
+                return
+            }
+            '\\' => check_escape(text, mut at)?,
+            _ => fail Malformed { problem: .Syntax, at },
+        }
+    }
+}
+
+priv fn check_escape(text: [u8], mut at: u64) fails { Malformed } {
+    let start = at
+    at += 2
+    match byte_at(text, start + 1) {
+        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => return,
+        'u' => {}
+        _ => fail Malformed { problem: .Syntax, at: start },
+    }
+    let .Some(unit) = hex4(text, at) else { fail Malformed { problem: .Syntax, at: start } }
+    at += 4
+    if unit < 0xd800 || unit > 0xdfff { return }
+    let low = if byte_at(text, at) == '\\' && byte_at(text, at + 1) == 'u' { hex4(text, at + 2) ?? 0 } else { 0 }
+    if !is_high_half(unit) || low < 0xdc00 || low > 0xdfff { fail Malformed { problem: .Syntax, at: start } }
+    at += 6
+}
+
+priv fn check_number(text: [u8], mut at: u64) fails { Malformed } {
+    let start = at
+    if byte_at(text, at) == '-' { at += 1 }
+    let first = byte_at(text, at)
+    let padded = first == '0' && is_digit(byte_at(text, at + 1))
+    if !is_digit(first) || padded { fail Malformed { problem: .Syntax, at: start } }
+    let .Some(number) = blood_hooks.decimal.scan(text, mut at, false) else { fail Malformed { problem: .Syntax, at: start } }
+    if !number.is_finite() { fail Malformed { problem: .NumberTooLarge, at: start } }
+}

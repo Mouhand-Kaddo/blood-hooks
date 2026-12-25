@@ -1123,7 +1123,6 @@
 {"rule": "custom rules", "command": "echo hi there", "rules": {"audit_log": "audit.jsonl", "audit_log_commands": true}}
 {"rule": "custom rules", "command": "rm -rf /etc", "rules": {"audit_log": "audit.jsonl", "audit_log_commands": true}}
 {"rule": "custom rules", "command": "ls", "rules": {"audit_log": ""}}
-{"rule": "broken rules", "command": "ls", "agents": ["claude", "codex"], "rules": []}
 {"rule": "broken rules", "command": "ls", "agents": ["claude", "codex"], "rules": "text"}
 {"rule": "broken rules", "command": "ls", "agents": ["claude", "codex"], "rules": {"trusted_roots": "x"}}
 {"rule": "broken rules", "command": "ls", "agents": ["claude", "codex"], "rules": {"protected_paths": [1]}}

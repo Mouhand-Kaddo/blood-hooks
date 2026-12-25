@@ -1,59 +1,50 @@
 namespace blood_hooks.stop
 
 /// Fails with every error suppression the changes add. One that only moved is not new.
-priv fn check_suppressions(root: str, changes: Changes) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    let search = SuppressionSearch { fresh: [], removed: Map.new() }
+priv fn check_suppressions(root: str, changes: Changes) needs { std.sys.Fs, blood_hooks.host.Children } fails { Problem } {
+    let search = SuppressionSearch { fresh: [], removed: [] }
+    let has_head = changes.head.is_some()
     if changes.head is .Some(head) {
-        let tracked = [file.clone() for file in changes.files if !changes.untracked.contains(file)]
+        let tracked: Vec<str> = []
+        for file in changes.files {
+            if !file.untracked { tracked.push(file.path.clone()) }
+        }
         for file in changes.deleted { tracked.push(file.clone()) }
         if !tracked.is_empty() { read_diff(mut search, tracked_diff(root, head, tracked)?) }
     }
     for file in changes.files {
-        if changes.head.is_some() && !changes.untracked.contains(file) { continue }
-        let source = try { std.sys.Fs.read_text(std.path.join(root, file))? } catch {
-            std.sys.IoError { kind, .. } => fail Problem { message: "$file: $kind" },
-            std.Malformed { .. } => fail Problem { message: "$file: stream did not contain valid UTF-8" },
-        }
-        read_new_file(mut search, file, source)
+        if has_head && !file.untracked { continue }
+        read_new_file(mut search, file.path, read_source(root, file.path)?)
     }
-    if !search.fresh.is_empty() { fail Problem { message: std.text.join(search.fresh, "\n") } }
+    if !search.fresh.is_empty() { fail Problem { message: blood_hooks.text.join(search.fresh, "\n") } }
+}
+
+priv fn read_source(root: str, file: str) -> str needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.read_text(blood_hooks.path.join(root, file))? } catch {
+        std.Malformed { .. } => fail about(file, "stream did not contain valid UTF-8"),
+        problem => fail unreadable(file, problem),
+    }
 }
 
 priv struct SuppressionSearch {
     fresh: Vec<str>,
     /// Suppressing lines of deleted files, which a new file may have taken over.
-    removed: Map<str, u64>,
+    removed: Vec<str>,
 }
 
-priv fn tracked_diff(root: str, head: str, files: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
-    let args: Vec<str> = [
-        "-c", "diff.noprefix=false",
-        "-c", "diff.mnemonicPrefix=false",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--find-renames",
-        "--output-indicator-new=>",
-        "--output-indicator-old=<",
-        "-U0",
-        head.clone(),
-        "--",
-    ]
-    let command = git(root, args)
-    for file in files { command.args.push(file.clone()) }
-    let output = try { std.sys.run_bytes(command, 0)? } catch {
-        std.sys.IoError { kind, .. } => fail Problem { message: "git diff: $kind" },
-    }
-    if output.status != .Code(0) { fail Problem { message: "git diff failed (${exit_text(output.status)})" } }
-    std.sys.decode_utf8_lossy(output.stdout)
+priv const DIFF_ARGUMENTS: str = "-c diff.noprefix=false -c diff.mnemonicPrefix=false diff --no-color --no-ext-diff --no-textconv --find-renames --output-indicator-new=> --output-indicator-old=< -U0"
+
+priv fn tracked_diff(root: str, head: str, files: Vec<str>) -> str needs { blood_hooks.host.Children } fails { Problem } {
+    let diff = git_output(root, "$DIFF_ARGUMENTS $head --", files, "git diff")?
+    if diff.exit != .Code(0) { fail unsuccessful("git diff", diff.exit) }
+    std.text.from_utf8_lossy(diff.stdout)
 }
 
 priv fn read_diff(mut search: SuppressionSearch, diff: str) {
     let bytes: [u8] = diff
     let file = ""
     let file_deleted = false
-    let hunk: Map<str, u64> = Map.new()
+    let hunk: Vec<str> = []
     let at: u64 = 0
     while at < bytes.len {
         let start = at
@@ -73,13 +64,13 @@ priv fn read_diff(mut search: SuppressionSearch, diff: str) {
             '<' => {
                 let old = line[1..line.len()]
                 if suppression(file, old) is .Some(directive) {
-                    if file_deleted { add_one(mut search.removed, std.text.trim_view(old)) } else { add_one(mut hunk, directive) }
+                    if file_deleted { search.removed.push(std.text.trim(old)) } else { hunk.push(directive.to_owned()) }
                 }
             },
             '>' => {
                 let new = line[1..line.len()]
                 if suppression(file, new) is .Some(directive) {
-                    if !take_one(mut hunk, directive) { search.fresh.push("$file: $new") }
+                    if !take(mut hunk, directive) { search.fresh.push("$file: $new") }
                 }
             },
             _ => {},
@@ -95,20 +86,19 @@ priv fn read_new_file(mut search: SuppressionSearch, file: str, source: str) {
         let end = std.bytes.next_line(bytes, mut at)
         let line = source[start..end]
         if suppression(file, line) is .None { continue }
-        if !take_one(mut search.removed, std.text.trim_view(line)) { search.fresh.push("$file: $line") }
+        if !take(mut search.removed, std.text.trim_view(line)) { search.fresh.push("$file: $line") }
     }
 }
 
-priv fn add_one(mut counts: Map<str, u64>, key: view str) {
-    let seen = counts.get_cloned(key) ?? 0
-    counts.insert(key.to_owned(), seen + 1)
-}
-
-priv fn take_one(mut counts: Map<str, u64>, key: view str) -> bool {
-    let left = counts.get_cloned(key) ?? 0
-    if left == 0 { return false }
-    counts.insert(key.to_owned(), left - 1)
-    true
+/// Removes one `wanted` from `texts` and says whether there was one.
+priv fn take(mut texts: Vec<str>, wanted: view str) -> bool {
+    for i in 0..texts.len() {
+        if texts[i] == wanted {
+            let _ = texts.swap_remove(i) ?? ""
+            return true
+        }
+    }
+    false
 }
 
 priv fn without_trailing_tabs(name: view str) -> view str {
@@ -120,8 +110,7 @@ priv fn without_trailing_tabs(name: view str) -> view str {
 
 /// The comment that silences a checker on this line, or the whole line when an attribute does.
 priv fn suppression(file: view str, line: view str) -> Option<view str> {
-    let extension = std.path.extension_view(file) ?? ""
-    let language = language_of_extension(extension)
+    let language = language_of(file)
     if language is .None { return .None }
     let python = language is .Some(.Python)
     if language is .Some(.Rust) {

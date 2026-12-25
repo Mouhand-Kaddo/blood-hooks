@@ -1,6 +1,5 @@
 namespace blood_hooks.safety
 
-@derive(std.Json)
 pub struct Rules {
     pub blocked_command_substrings: Vec<str> = [],
     pub protected_paths: Vec<str> = [],
@@ -31,9 +30,39 @@ priv fn read_rules(path: str, kind: str) -> Rules needs { std.sys.Fs } fails { B
         std.sys.IoError { kind: cause, .. } => fail BadRules { message: "failed to read $kind'$path': $cause" }
         std.Malformed { .. } => fail BadRules { message: "failed to read $kind'$path': stream did not contain valid UTF-8" }
     }
-    try { std.json.decode<Rules>(raw)? } catch {
-        std.json.Bad { .. } => fail BadRules { message: "invalid JSON in $kind'$path'" }
-    }
+    let .Some(rules) = Rules.from_json(raw) else { fail BadRules { message: "invalid JSON in $kind'$path'" } }
+    rules
+}
+
+priv const RULE_NAMES: [str; 7] = [
+    "blocked_command_substrings", "protected_paths", "allow_command_substrings", "trusted_roots",
+    "audit_log", "ask_fallback", "audit_log_commands",
+]
+
+/// The rules in `text`, or `.None` when a rule has the wrong type or stands there twice. Keys it does not know are left alone.
+priv fn Rules.from_json(text: str) -> Option<Rules> {
+    let root = blood_hooks.json.parse(text) ?? blood_hooks.json.Node.null()
+    if !root.is_object() || root.repeats(RULE_NAMES) { return .None }
+    .Some(Rules {
+        blocked_command_substrings: list_at(root, "blocked_command_substrings")?,
+        protected_paths: list_at(root, "protected_paths")?,
+        allow_command_substrings: list_at(root, "allow_command_substrings")?,
+        audit_log: text_or_null_at(root, "audit_log")?,
+        audit_log_commands: if root.get("audit_log_commands") is .Some(flag) { flag.as_bool()? } else { false },
+        ask_fallback: text_or_null_at(root, "ask_fallback")?,
+        trusted_roots: list_at(root, "trusted_roots")?,
+    })
+}
+
+/// The strings under `key`, none when it is absent, or `.None` when it holds anything else.
+priv fn list_at(root: blood_hooks.json.Node, key: str) -> Option<Vec<str>> {
+    if root.get(key) is .Some(value) { value.as_texts() } else { .Some([]) }
+}
+
+/// The string under `key` if there is one. The outer `.None` stands for a value that is neither a string nor `null`.
+priv fn text_or_null_at(root: blood_hooks.json.Node, key: str) -> Option<Option<str>> {
+    let value = root.get(key) ?? blood_hooks.json.Node.null()
+    if value.is_null() { .Some(.None) } else { .Some(.Some(value.as_str()?)) }
 }
 
 priv fn default_rules_path() -> Option<str> needs { std.sys.Env } {

@@ -63,7 +63,7 @@ priv fn changed_dir(dir: str, args: [str]) -> str needs { std.sys.Env } {
 
 priv fn under(dir: str, path: str) -> str needs { std.sys.Env } {
     let expanded = blood_hooks.safety.expand_tilde(path)
-    std.path.join(dir, expanded)
+    blood_hooks.path.join(dir, expanded)
 }
 
 priv fn git_message_files(args: [str], start: str) -> Option<Vec<str>> needs { std.sys.Env } {
