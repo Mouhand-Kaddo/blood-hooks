@@ -6,7 +6,7 @@ It is a port of agent-hook, which is written in Rust. The same input should give
 
 It needs Blood 0.0.23. Blood is a pre-alpha language and its compiler has known bugs, some of which can produce a wrong program without a warning. Run the tests and the parity check below on every build before you rely on it.
 
-The pre-tool check takes about 0.21 ms from launch to exit on a short command and 0.28 ms on a long chain, against 0.45 ms and 0.49 ms for agent-hook 0.2.0. The binary is 449 KB against 973 KB. `tools/bench.sh` measures both.
+The pre-tool check takes about 0.21 ms from launch to exit on a short command and 0.28 ms on a long chain, against 0.45 ms and 0.49 ms for agent-hook 0.2.0. The binary is 452 KB against 973 KB. `tools/bench.sh` measures both.
 
 It differs from agent-hook on purpose in two places, both stricter: a symlink whose target is not valid UTF-8 is refused, and so is a rules file that is not a JSON object.
 
