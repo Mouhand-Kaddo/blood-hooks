@@ -66,23 +66,16 @@ priv fn join_path(base: str, child: str) -> str {
 }
 
 /// Whether `path` is `prefix` or lies below it, component by component.
-priv fn is_within(path: str, prefix: str) -> bool { end_of_prefix(path, prefix) is .Some(_) }
-
-priv fn is_same_path(path: str, other: str) -> bool {
-    let .Some(end) = end_of_prefix(path, other) else { return false }
-    next_part(path, end) is .None
-}
-
-priv fn end_of_prefix(path: str, prefix: str) -> Option<u64> {
+priv fn is_within(path: str, prefix: str) -> bool {
     let path_at: u64 = 0
     let prefix_at: u64 = 0
     while next_part(prefix, prefix_at) is .Some(wanted) {
-        let .Some(found) = next_part(path, path_at) else { return .None }
-        if path[found.start..found.end] != prefix[wanted.start..wanted.end] { return .None }
+        let .Some(found) = next_part(path, path_at) else { return false }
+        if path[found.start..found.end] != prefix[wanted.start..wanted.end] { return false }
         path_at = found.end
         prefix_at = wanted.end
     }
-    .Some(path_at)
+    true
 }
 
 /// The physical path of something that exists, with every symbolic link followed.
@@ -93,4 +86,29 @@ priv fn canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => .None
     }
+}
+
+/// The directory `text` names when used from `dir`, with `~` and `$HOME` expanded.
+priv fn expand_place(text: str, dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    for name in ["~", "$$HOME", "$${HOME}"] {
+        if rest_after(text, name) is .Some(rest) {
+            let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+            return .Some(join_path(home, rest))
+        }
+    }
+    let .Some(base) = dir else { return if is_absolute(text) { .Some(text.clone()) } else { .None } }
+    for name in ["$$PWD", "$${PWD}"] {
+        if rest_after(text, name) is .Some(rest) { return .Some(join_path(base, rest)) }
+    }
+    .Some(join_path(base, text))
+}
+
+/// What follows the folder `name` stands for in `text`, without leading separators.
+priv fn rest_after(text: str, name: str) -> Option<view str> {
+    if !text.starts_with(name) { return .None }
+    let bytes: [u8] = text
+    let start = name.len()
+    if start < bytes.len() && bytes[start] != '/' { return .None }
+    while start < bytes.len() && bytes[start] == '/' { start += 1 }
+    .Some(text[start..bytes.len()])
 }

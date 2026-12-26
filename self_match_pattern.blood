@@ -141,7 +141,12 @@ priv fn bracket_pattern(text: str, pattern: Range, reader: Reader, mut brackets:
         if escaped {
             escaped = false
             if at_start {
-                fail CannotRewrite {}
+                if byte != '[' || quote.is_some() || reader is .EnvSplit {
+                    fail CannotRewrite {}
+                }
+                in_set = true
+                set_is_empty = true
+                at_start = false
             }
         } else if byte == '\\' {
             escaped = true

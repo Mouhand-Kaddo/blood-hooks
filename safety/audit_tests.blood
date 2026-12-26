@@ -8,7 +8,7 @@ priv layer SoleUser: blood_hooks.host.Owner {
 
 priv fn logged(command: str, rules: Rules) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, blood_hooks.host.Owner } fails { std.sys.IoError, std.Malformed } {
     let event = shell_event(command, .None)
-    record_decision(event, evaluate(event, rules), rules)
+    record_decision(event, .Deny { reason: evaluate(event, rules) ?? "" }, rules)
     std.sys.Fs.read_text("/home/me/log/audit.jsonl")?
 }
 
@@ -41,15 +41,9 @@ test "every reason has a category" {
     for (reason, category) in [
         ("Accessing sensitive credential/key file is blocked: x", "protected_path"),
         ("Refusing to write Slack bot token (xoxb-...) into file", "secret_in_content"),
-        ("Matched custom blocked pattern: x", "custom_rule"),
-        ("`pkill -f` would match itself", "self_match_unrewritable"),
-        ("Force-pushing to main/master without --force-with-lease is blocked", "git_safety"),
-        ("Catastrophic recursive rm blocked on target: / (a system directory)", "destructive_rm"),
-        ("Disk formatting / partitioning command blocked: fdisk", "destructive_disk"),
-        ("Piping remote download (curl/wget) directly into a shell/interpreter is blocked", "remote_shell_pipe"),
-        ("Shell command nesting exceeded maximum inspection depth", "nesting_depth_exceeded"),
-        ("Package publish requires explicit confirmation: npm publish", "package_publish"),
-        ("Fork bomb pattern detected", "policy_triggered"),
+        ("Refusing to write GitHub fine-grained PAT (github_pat_...) into file", "secret_in_content"),
+        ("This git commit message credits an AI agent", "commit_credit"),
+        ("Malformed hook JSON payload", "policy_triggered"),
     ] {
         assert reason_category(reason) == category
     }

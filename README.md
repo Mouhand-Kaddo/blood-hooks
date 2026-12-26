@@ -2,24 +2,22 @@
 
 One [Blood](https://github.com/anomalyco/blood) binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **OpenCode** and **Pi**.
 
-It is a port of [agent-hook](https://github.com/Mouhand-Kaddo/agent-hook), which is written in Rust. The same input should give the same decision, exit status and message, with `agent-hook` replaced by `blood-hooks`.
+It helps agents instead of policing them. It fixes calls that would trip over themselves, tells agents things they cannot see, and leaves the judgement about risky commands to them. Only secrets and AI credits in commits are refused.
+
+It started as a port of [agent-hook](https://github.com/Mouhand-Kaddo/agent-hook), which is written in Rust and also blocks destructive commands. blood-hooks stopped doing that in 0.2.0.
 
 It needs Blood 0.0.23. Blood is a pre-alpha language and its compiler has known bugs, some of which can produce a wrong program without a warning. Run the tests and the parity check below on every build before you rely on it.
 
-The pre-tool check takes about 0.21 ms from launch to exit on a short command and 0.28 ms on a long chain, against 0.45 ms and 0.49 ms for agent-hook 0.2.0. The binary is 452 KB against 973 KB. `tools/bench.sh` measures both.
-
-It differs from agent-hook on purpose in three places. Two are stricter: a symlink whose target is not valid UTF-8 is refused, and so is a rules file that is not a JSON object. One is looser: a `pkill -f` or `pgrep -f` pattern that starts with a variable, such as `$DIR/run.sh`, is rewritten instead of refused.
+The pre-tool check takes about 0.18 ms from launch to exit on a short command and 0.24 ms on a long chain, against 0.40 ms and 0.45 ms for agent-hook. The binary is 428 KB against 998 KB. `tools/bench.sh` measures both.
 
 ## Subcommands
 
-- `pre-tool` checks a tool call before it runs.
-  - Rewrites `pkill -f` / `pgrep -f` patterns so they cannot match the calling shell (`manage.py` becomes `[m]anage.py`, and `$DIR/run.sh` becomes `$DIR/[r]un.sh`).
-  - Denies recursive deletes (`rm -r`, or `find` with `-delete` or `-exec rm`) of system directories, the home directory, the whole working directory and `trusted_roots`. Asks before one removes any other visible top-level folder in the home directory. A `find` narrowed by a test such as `-name` is allowed.
-  - Denies disk formatting, `dd` to block devices, and git commands that lose work: `git push --force` to main/master or deleting them, `git reset --hard`, `git clean -f`, and `git checkout` or `git restore` of the whole tree.
-  - Denies running a download unread: `curl … | bash`, `bash <(curl …)`, `bash -c "$(curl …)"`. A download piped into a program that only parses it (`curl … | python3 -c …`) is allowed.
-  - Denies the agent's file tools, and common commands such as `cat`, `grep`, `sed`, `cp`, `curl -d @file` and `git add`, access to `.env` files and private keys. Denies writing API keys into files. `.env.*.example` templates and public certificates stay readable, and so does loading a file without showing it (`source .env`, `--env-file .env`).
-  - Denies Claude Code's main agent a foreground `sleep` of 30 s or more at the start of a command (`sleep 240; cat out`). Claude is woken when a background task exits, so it should end its turn instead. Background runs, subagents and the other agents are exempt.
+- `pre-tool` looks at a tool call before it runs.
+  - Rewrites `pkill -f` / `pgrep -f` patterns so they cannot match the calling shell (`manage.py` becomes `[m]anage.py`, and `$DIR/run.sh` becomes `$DIR/[r]un.sh`). A pattern it cannot rewrite, such as `"$PAT"`, runs as it is, and Claude Code and Codex are told why it may match itself.
+  - Moves a foreground `sleep` of 30 s or more at the start of a command (`sleep 240; cat out`) to the background when Claude Code's main agent runs it. Claude is woken when a background task exits, so you can talk to it in the meantime. Subagents and the other agents are left alone.
+  - Denies the agent's file tools, and common commands such as `cat`, `grep`, `sed`, `cp`, `curl -d @file` and `git add`, access to `.env` files, private keys and the `protected_paths` in `rules.json`. Denies writing API keys into files. `.env.*.example` templates and public certificates stay readable, and so does loading a file without showing it (`source .env`, `--env-file .env`).
   - Denies a `git commit`, `git commit-tree` or `git merge` whose message credits an AI agent (`Co-Authored-By: Claude …`, `Claude-Session:`, `Generated with Claude Code`), typed inline or in the file given to `-F`. Pull request bodies are left alone. It reads the command only, so a script that commits on its own is not seen.
+  - Lets everything else run, including `rm -rf`, `git reset --hard`, force pushes and `curl … | bash`.
   - Logs each decision to the `audit_log` path in `rules.json`.
 - `stop-check` runs when the agent finishes a turn, only in repos under `trusted_roots`.
   - Checks changed files read-only by default using the configured Ruff, Biome, Prettier, ESLint, gofmt, go vet and rustfmt tools. A clean checkout has no files to check. Run the project's verification task before handoff.
@@ -41,7 +39,9 @@ It differs from agent-hook on purpose in three places. Two are stricter: a symli
 
 ## Limits
 
-This is a safety net for an agent's mistakes, not a sandbox. It reads the command text before it runs, so it cannot see what a script does, what a variable holds (`rm -rf "$DIR"`), what a recursive search turns up (`grep -r KEY .`), or a download that is saved first and run later. Use containers or file permissions against an agent you do not trust.
+Nothing here stops a destructive command. Use backups, containers, file permissions or your agent's own permission settings for that.
+
+The guard on secrets catches slips, not intent. It reads the command text before it runs, so it cannot see what a script does, what a variable holds (`cat "$FILE"`), or what a recursive search turns up (`grep -r KEY .`).
 
 ## Build and test
 
@@ -57,7 +57,7 @@ tools/bench.sh
 
 - `tools/build.sh [0|1|2|3|s|z]` writes `./blood-hooks`. The optimisation level defaults to `z`, the smallest, which starts as fast as the others. On 64-bit x86 Linux it links statically against musl, because a static binary starts faster. It downloads a pinned musl package, checks its SHA-256 and unpacks it into `.toolchain/`; nothing is installed on the system. `tools/startup.c` skips the Blood runtime's own read of `/proc/self/environ`, which only looks for a thread limit and costs 45 µs per launch. Other machines get a normal build.
 - `python3 -m unittest discover tests` runs the built binary from outside. Set `BLOOD_HOOKS_BIN` to test another one.
-- `tests/parity.py` sends the cases in `tests/parity_cases.jsonl` to both the Rust binary and this one and reports every difference. Only the wording of JSON parse errors may differ. It expects a release build of agent-hook in `../agent-hook`; `--rust` and `--blood` take other paths.
+- `tests/parity.py` sends the cases in `tests/parity_cases.jsonl` to both the Rust binary and this one and reports every difference. It skips calls that agent-hook answers with a block blood-hooks no longer has. Beyond that, only the wording of JSON parse errors may differ. It expects a release build of agent-hook in `../agent-hook`; `--rust` and `--blood` take other paths.
   - `--transcripts ~/.claude/projects --limit 20000` uses the shell, read and write calls from your Claude Code transcripts instead. The commands are never run. If something differs, the payloads go to a private file in the temporary folder. That file may hold secrets, so delete it when you are done.
 - `tools/bench.sh` compares launch time and size with the Rust binary and with a program that does nothing. It takes `--rust`, `--blood` and `--rounds`.
 

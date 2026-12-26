@@ -1,12 +1,9 @@
 namespace blood_hooks.safety
 
 pub struct Rules {
-    pub blocked_command_substrings: Vec<str> = [],
     pub protected_paths: Vec<str> = [],
-    pub allow_command_substrings: Vec<str> = [],
     pub audit_log: Option<str> = .None,
     pub audit_log_commands: bool = false,
-    pub ask_fallback: Option<str> = .None,
     pub trusted_roots: Vec<str> = [],
 }
 
@@ -34,22 +31,16 @@ priv fn read_rules(path: str, kind: str) -> Rules needs { std.sys.Fs } fails { B
     rules
 }
 
-priv const RULE_NAMES: [str; 7] = [
-    "blocked_command_substrings", "protected_paths", "allow_command_substrings", "trusted_roots",
-    "audit_log", "ask_fallback", "audit_log_commands",
-]
+priv const RULE_NAMES: [str; 4] = ["protected_paths", "trusted_roots", "audit_log", "audit_log_commands"]
 
 /// The rules in `text`, or `.None` when a rule has the wrong type or stands there twice. Keys it does not know are left alone.
 priv fn Rules.from_json(text: str) -> Option<Rules> {
     let root = blood_hooks.json.parse(text) ?? blood_hooks.json.Node.null()
     if !root.is_object() || root.repeats(RULE_NAMES) { return .None }
     .Some(Rules {
-        blocked_command_substrings: list_at(root, "blocked_command_substrings")?,
         protected_paths: list_at(root, "protected_paths")?,
-        allow_command_substrings: list_at(root, "allow_command_substrings")?,
         audit_log: text_or_null_at(root, "audit_log")?,
         audit_log_commands: if root.get("audit_log_commands") is .Some(flag) { flag.as_bool()? } else { false },
-        ask_fallback: text_or_null_at(root, "ask_fallback")?,
         trusted_roots: list_at(root, "trusted_roots")?,
     })
 }
@@ -81,10 +72,6 @@ priv fn is_reachable(path: str) -> bool needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false
     }
-}
-
-pub fn Rules.ask_allows(rules: Rules) -> bool {
-    if rules.ask_fallback is .Some(fallback) { std.text.eq_ignore_ascii_case(fallback, "allow") } else { false }
 }
 
 /// Whether `repo` lies in one of the trusted roots.

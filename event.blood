@@ -27,6 +27,15 @@ pub struct Event {
 pub enum Decision {
     Allow,
     Deny { reason: str },
-    Ask { reason: str },
-    Rewrite { command: str },
+    Adjust(Adjustment),
+}
+
+/// Help with a call that still runs.
+@derive(Eq, Show)
+pub struct Adjustment {
+    /// The command to run in place of the agent's.
+    pub command: Option<str> = .None,
+    pub in_background: bool = false,
+    /// What the agent should know, for the agents that can be told while the call runs.
+    pub note: Option<str> = .None,
 }

@@ -35,9 +35,6 @@ test "paths compare by component" {
     assert !is_within("/home/meme", "/home/me")
     assert !is_within("/home", "/home/me")
     assert !is_within("home/me", "/home")
-    assert is_same_path("/etc/", "/etc/.")
-    assert !is_same_path("/etc/x", "/etc")
-    assert !is_same_path("./a", "a")
 }
 
 test "canonical_path follows links and refuses what is missing" {
@@ -49,5 +46,18 @@ test "canonical_path follows links and refuses what is missing" {
         assert canonical_path("/real/missing") is .None
         assert canonical_path("/dangling") is .None
         assert canonical_path("") is .None
+    }
+}
+
+test "expand_place needs a folder for relative places" {
+    provide { std.sys.Env.Test } {
+        assert expand_place("~/a", .None) is .None
+        assert expand_place("a", .None) is .None
+        assert expand_place("$$PWD", .None) is .None
+        assert expand_place("/a", .None) == .Some("/a")
+        assert expand_place("$$PWD//a", .Some("/w")) == .Some("/w/a")
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert expand_place("~", .None) == .Some("/home/me/")
+        assert expand_place("~bob", .Some("/w")) == .Some("/w/~bob")
     }
 }

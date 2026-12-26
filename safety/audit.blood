@@ -20,8 +20,7 @@ pub fn record_decision(event: blood_hooks.event.Event, decision: blood_hooks.eve
     match decision {
         .Allow => write_verdict(mut line, "allow", .None),
         .Deny { reason } => write_verdict(mut line, "deny", .Some(logged_reason(reason, rules))),
-        .Ask { reason } => write_verdict(mut line, "ask", .Some(logged_reason(reason, rules))),
-        .Rewrite { .. } => write_verdict(mut line, "rewrite", .Some("self-match pattern bracketed")),
+        .Adjust(help) => write_verdict(mut line, if help.command is .None && !help.in_background { "allow" } else { "rewrite" }, .Some(adjustment_detail(help))),
     }
     line.key("cmd")
     if rules.audit_log_commands { line.optional_text(event.command) } else { line.optional_text(command_name(event.command)) }
@@ -37,6 +36,11 @@ priv fn write_verdict(mut line: blood_hooks.json.Writer, decision: str, detail: 
     line.optional_text(detail)
 }
 
+priv fn adjustment_detail(help: blood_hooks.event.Adjustment) -> str {
+    if help.in_background { return "long sleep moved to the background" }
+    if help.command is .Some(_) { "self-match pattern bracketed" } else { "self-match explained" }
+}
+
 priv const NANOS_PER_SECOND: u64 = 1_000_000_000
 
 priv fn logged_reason(reason: str, rules: Rules) -> str {
@@ -44,29 +48,16 @@ priv fn logged_reason(reason: str, rules: Rules) -> str {
 }
 
 /// Phrases of our own reasons and what each says a reason is about. The first that fits counts.
-priv const CATEGORIES: [(str, str); 23] = [
+priv const CATEGORIES: [(str, str); 10] = [
     (".env", "protected_path"),
     ("credential/key", "protected_path"),
     ("Protected path", "protected_path"),
-    ("protected file", "protected_path"),
     ("private key", "secret_in_content"),
     ("API key", "secret_in_content"),
     ("Access Key", "secret_in_content"),
     ("token", "secret_in_content"),
-    ("Custom", "custom_rule"),
-    ("custom", "custom_rule"),
-    ("pkill -f", "self_match_unrewritable"),
+    ("GitHub fine-grained", "secret_in_content"),
     ("credits an AI agent", "commit_credit"),
-    ("git ", "git_safety"),
-    ("Force-push", "git_safety"),
-    ("recursive rm", "destructive_rm"),
-    ("block device", "destructive_disk"),
-    ("Formatting", "destructive_disk"),
-    ("formatting", "destructive_disk"),
-    ("Piping remote download", "remote_shell_pipe"),
-    ("foreground `sleep", "foreground_wait"),
-    ("nesting exceeded", "nesting_depth_exceeded"),
-    ("publish", "package_publish"),
     ("", "policy_triggered"),
 ]
 

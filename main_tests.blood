@@ -26,7 +26,7 @@ test "help and bad arguments explain themselves" {
     provide { std.sys.SystemProcess } {
         let bare = finish([], "")?
         assert bare.status == 0
-        assert bare.err.starts_with("blood-hooks v0.1.1 (unknown) — cross-agent hook binary")
+        assert bare.err.starts_with("blood-hooks v0.2.0 (unknown) — cross-agent hook binary")
         assert finish(["--help"], "")?.err == bare.err
         let missing = finish(["--agent", "pi"], "")?
         assert missing.status == 2
@@ -38,7 +38,7 @@ test "help and bad arguments explain themselves" {
         assert unknown_agent.err == "blood-hooks: unknown agent 'vim' (use auto|claude|agy|codex|opencode|pi)\n"
         let unknown = finish(["dance"], "")?
         assert unknown.status == 2
-        assert unknown.err.starts_with("blood-hooks: unknown subcommand 'dance'\nblood-hooks v0.1.1 (unknown)")
+        assert unknown.err.starts_with("blood-hooks: unknown subcommand 'dance'\nblood-hooks v0.2.0 (unknown)")
     }
 }
 
@@ -48,6 +48,18 @@ test "harmless calls pass" {
         assert allowed.status == 0
         assert allowed.out == ""
         assert finish(["--agent", "auto", "pre-tool"], "")?.status == 0
+    }
+}
+
+test "help is combined and never covers a refusal" {
+    provide { std.sys.SystemProcess } {
+        let both = finish(["pre-tool"], r#"{"tool_name":"Bash","tool_input":{"command":"sleep 60; pgrep -f celery"}}"#)?.out
+        assert both.contains(r#""updatedInput":{"command":"sleep 60; pgrep -f \\[c]elery","run_in_background":true}"#)
+        assert both.contains(r#""additionalContext":"This long sleep now runs in the background"#)
+        let explained = finish(["pre-tool"], r#"{"tool_name":"Bash","tool_input":{"command":"pkill -f \"$PAT\""}}"#)?.out
+        assert explained.contains(r#""additionalContext":"pkill -f"#) && !explained.contains("updatedInput")
+        assert finish(["pre-tool"], r#"{"tool_name":"Bash","tool_input":{"command":"sleep 60; cat .env"}}"#)?.out.contains(r#""permissionDecision":"deny""#)
+        assert finish(["pre-tool"], r#"{"tool_name":"Bash","tool_input":{"command":"rm -rf / && git reset --hard"}}"#)?.out == ""
     }
 }
 

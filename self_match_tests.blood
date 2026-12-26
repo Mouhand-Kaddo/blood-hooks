@@ -3,7 +3,7 @@ namespace blood_hooks.self_match
 priv fn rewritten(command: str) -> str {
     match rewrite(command) {
         .Unchanged => "unchanged",
-        .Unrewritable { .. } => "refused",
+        .Unrewritable => "unrewritable",
         .Rewritten(safe) => safe,
     }
 }
@@ -27,6 +27,8 @@ test "leaves commands that cannot match themselves alone" {
     assert rewritten("echo pkill") == "unchanged"
     assert rewritten("grep -n 'pkill -f' notes.md") == "unchanged"
     assert rewritten(r#"pkill -f "[a|b]foo""#) == "unchanged"
+    assert rewritten(r"pkill -f \[m]anage.py") == "unchanged"
+    assert rewritten(r"eval 'pkill -f \[m]anage.py'") == "unchanged"
     assert rewritten("pkill -uf manage.py") == "unchanged"
     assert rewritten("pkill -- --full") == "unchanged"
     assert rewritten(r#"pkill -f "[m]anage.py">|/dev/null"#) == "unchanged"
@@ -40,30 +42,17 @@ test "brackets after a leading variable" {
     assert rewritten(r#"pkill -f "$A/one|$B/two""#) == r#"pkill -f "$A/[o]ne|$B/[t]wo""#
 }
 
-test "refuses patterns it cannot bracket" {
-    assert rewritten(r#"pgrep -f "$PAT""#) == "refused"
-    assert rewritten(r#"pgrep -af "$S/""#) == "refused"
-    assert rewritten(r#"pkill -f "$1/run""#) == "refused"
-    assert rewritten(r#"pkill -f "${S:-x}/run""#) == "refused"
-    assert rewritten(r#"pkill -f '$S/run'"#) == "refused"
-    assert rewritten("pkill -f '.*celery'") == "refused"
-    assert rewritten("pkill -f '(a|b)'") == "refused"
-    assert rewritten(r#"pkill -f "foo|""#) == "refused"
-    assert rewritten(r#"pkill -f "^""#) == "refused"
-}
-
-test "refusals say what to run instead" {
-    let .Unrewritable(reason) = rewrite("pkill -f '^'") else {
-        assert false
-        return
-    }
-    assert reason == """
-        pkill -f / pgrep -f also matches this command's own shell, because its command line contains the pattern, and this pattern could not be rewritten automatically. Use one of:
-        - pgrep -x <name> / pkill -x <name> (exact process name)
-        - kill "$$(cat <pidfile>)" with a PID you saved when starting it
-        - systemctl --user stop <unit>
-        - bracket one character so the pattern cannot match itself: pgrep -f '[m]anage.py test'
-        """
+test "says when a pattern cannot be bracketed" {
+    assert rewritten(r#"pgrep -f "$PAT""#) == "unrewritable"
+    assert rewritten(r#"pgrep -af "$S/""#) == "unrewritable"
+    assert rewritten(r#"pkill -f "$1/run""#) == "unrewritable"
+    assert rewritten(r#"pkill -f "${S:-x}/run""#) == "unrewritable"
+    assert rewritten(r#"pkill -f '$S/run'"#) == "unrewritable"
+    assert rewritten("pkill -f '.*celery'") == "unrewritable"
+    assert rewritten("pkill -f '(a|b)'") == "unrewritable"
+    assert rewritten(r#"pkill -f "\[m]anage.py""#) == "unrewritable"
+    assert rewritten(r#"pkill -f "foo|""#) == "unrewritable"
+    assert rewritten(r#"pkill -f "^""#) == "unrewritable"
 }
 
 test "tells options and signals from the pattern" {
@@ -118,7 +107,7 @@ test "rewrites inside nested shells" {
     assert rewritten("eval pkill -f 'manage.py'") == r"eval pkill -f '\[m]anage.py'"
     assert rewritten(r#"eval pkill -f "manage.py""#) == r#"eval pkill -f "\[m]anage.py""#
     assert rewritten("eval 'pkill -f manage.py'") == r"eval 'pkill -f \[m]anage.py'"
-    assert rewritten("eval eval pkill -f manage.py") == "refused"
+    assert rewritten("eval eval pkill -f manage.py") == "unrewritable"
     assert rewritten("bash +o errexit -c 'pkill -f manage.py'") == r"bash +o errexit -c 'pkill -f \[m]anage.py'"
     assert rewritten("bash -O extglob -c 'pkill -f manage.py'") == r"bash -O extglob -c 'pkill -f \[m]anage.py'"
     assert rewritten("bash -eo pipefail -c 'pkill -f manage.py'") == r"bash -eo pipefail -c 'pkill -f \[m]anage.py'"
@@ -132,8 +121,8 @@ test "follows env and its split strings" {
     assert rewritten("env -S 'FOO=1' pkill -f manage.py") == r"env -S 'FOO=1' pkill -f \[m]anage.py"
     assert rewritten("env -S 'sh -c' 'pkill -f manage.py'") == r"env -S 'sh -c' 'pkill -f \[m]anage.py'"
     assert rewritten("env -S 'printf %s' pgrep -f worker") == "unchanged"
-    assert rewritten(r#"env -S 'sh -c "pkill -f manage.py"'"#) == "refused"
-    assert rewritten(r"env -S 'p\kill -f' manage.py") == "refused"
+    assert rewritten(r#"env -S 'sh -c "pkill -f manage.py"'"#) == "unrewritable"
+    assert rewritten(r"env -S 'p\kill -f' manage.py") == "unrewritable"
 }
 
 test "looks past heredocs, comments and quoted text" {
@@ -151,8 +140,8 @@ test "looks past heredocs, comments and quoted text" {
 
 test "reads broken commands to their end" {
     assert rewritten("pkill -f 'foo") == "pkill -f '[f]oo"
-    assert rewritten("pkill -f \"") == "refused"
-    assert rewritten("pkill -f \\") == "refused"
+    assert rewritten("pkill -f \"") == "unrewritable"
+    assert rewritten("pkill -f \\") == "unrewritable"
     assert rewritten("$$(pkill -f foo") == r"$(pkill -f \[f]oo"
 }
 
@@ -163,6 +152,6 @@ test "gives up on substitutions nested too deep" {
         opening.push("$$(")
         closing.push(")")
     }
-    assert rewritten("echo '' ${opening}pkill -f foo$closing") == "refused"
+    assert rewritten("echo '' ${opening}pkill -f foo$closing") == "unrewritable"
     assert rewritten("echo '' ${opening}true$closing") == "unchanged"
 }

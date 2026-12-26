@@ -78,7 +78,7 @@ function enforcePreTool(tool, inputObj, sessionID, directory) {
     return;
   }
   const reason =
-    res && typeof res === "object" && (res.decision === "deny" || res.decision === "ask")
+    res && typeof res === "object" && res.decision === "deny"
       ? res.reason || "policy violation"
       : "invalid blood-hooks pre-tool verdict";
   throw new Error(`blood-hooks blocked: ${reason}`);
