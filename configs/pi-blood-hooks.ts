@@ -81,7 +81,7 @@ export default function (pi) {
       return;
     }
     const reason =
-      res && typeof res === "object" && (res.decision === "deny" || res.decision === "ask")
+      res && typeof res === "object" && res.decision === "deny"
         ? res.reason || "policy violation"
         : "invalid blood-hooks pre-tool verdict";
     return {

@@ -29,6 +29,12 @@ PARSE_ERROR_WORDING = [
 ]
 
 
+STILL_REFUSED = re.compile(
+    r"^blood-hooks: |Accessing |Protected path |Refusing to write |credits an AI agent|Malformed hook |Failed to read hook "
+)
+STILL_LOGGED = {None, "protected_path", "secret_in_content", "commit_credit", "self-match pattern bracketed"}
+
+
 @dataclass(frozen=True)
 class Call:
     tool: str
@@ -123,7 +129,23 @@ def decision_of(status: int, shown) -> str:
         return "text"
     if output.keys() & {"updatedInput", "overwrite"}:
         return "rewrite"
+    if "additionalContext" in output:
+        return "allow"
     return output.get("permissionDecision") or output.get("decision") or "text"
+
+
+def is_retired(call: Call, expected: Outcome) -> bool:
+    """Whether agent-hook blocked the call for a reason blood-hooks no longer has."""
+    if "pre-tool" not in call.args or expected.decision not in ("deny", "ask"):
+        return False
+    shown, stderr = expected.message
+    output = shown.get("hookSpecificOutput", shown) if isinstance(shown, dict) else {}
+    reason = output.get("permissionDecisionReason") or output.get("reason") or stderr
+    return not STILL_REFUSED.search(reason)
+
+
+def still_logged(records: Counter) -> Counter:
+    return Counter({text: count for text, count in records.items() if json.loads(text).get("detail") in STILL_LOGGED})
 
 
 def reworded(value):
@@ -295,8 +317,6 @@ def make_home(home: Path):
 def rules_text() -> str:
     rules = json.loads((ROOT / "configs/rules.json").read_text())
     rules["audit_log"] = "audit.jsonl"
-    rules["blocked_command_substrings"] = ["parity-blocked"]
-    rules["allow_command_substrings"] = ["parity-allowed"]
     rules["protected_paths"] += ["config/private.toml", "~/vault/master.txt"]
     return json.dumps(rules)
 
@@ -308,12 +328,18 @@ def compare(calls: Iterator[Call], rust: Side, blood: Side, workers: int, detail
             outcomes = zip(batch, pool.map(rust.run, batch), pool.map(blood.run, batch))
             for call, expected, actual in outcomes:
                 compared += 1
+                if is_retired(call, expected):
+                    decisions["retired"] += 1
+                    if actual.decision in ("crash", "timeout", "text"):
+                        details.add_call(call, expected, actual)
+                    continue
                 decisions[expected.decision] += 1
                 if expected != actual:
                     details.add_call(call, expected, actual)
     missing = rust.audit_records()
     extra = blood.audit_records()
-    details.add_audit(missing - extra, extra - missing)
+    unmatched = extra - missing if missing.total() != extra.total() else Counter()
+    details.add_audit(still_logged(missing) - extra, unmatched)
     return compared, decisions
 
 

@@ -1,9 +1,10 @@
 namespace blood_hooks
 
-priv const VERSION: str = "0.1.1"
+priv const VERSION: str = "0.2.0"
 /// `tools/build.sh` puts the commit here in the copy it builds.
 priv const COMMIT: str = "unknown"
 priv const BLOCKED: u8 = 2
+priv const MOVED_TO_BACKGROUND: str = "This long sleep now runs in the background so it does not hold the turn. If nothing else is left to do, end your turn: you are woken when it exits. A command you started with run_in_background wakes you by itself, without a sleep."
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, blood_hooks.host.Owner.Live, blood_hooks.host.OwnerCalls, blood_hooks.host.Children.Live, blood_hooks.host.ProcessCalls } {
@@ -86,11 +87,30 @@ priv fn pre_tool(agent: Option<blood_hooks.event.Agent>, rules: blood_hooks.safe
     let event = blood_hooks.event.normalize(agent, "PreToolUse", received.ok() ?? blood_hooks.json.Document.new())
     let decision = refusal ?? decide(event, rules)
     blood_hooks.safety.record_decision(event, decision, rules)
-    blood_hooks.event.emit(event, decision, rules.ask_allows())
+    blood_hooks.event.emit(event, decision)
 }
 
+/// Secrets and commit credits are refused. Everything else runs, with help where the call would trip over itself.
 priv fn decide(event: blood_hooks.event.Event, rules: blood_hooks.safety.Rules) -> blood_hooks.event.Decision needs { std.sys.Fs, std.sys.Env } {
-    blood_hooks.wait.check(event) ?? blood_hooks.commit_credit.check(event) ?? blood_hooks.safety.evaluate(event, rules)
+    if blood_hooks.commit_credit.check(event) is .Some(reason) { return .Deny { reason: reason.clone() } }
+    if blood_hooks.safety.evaluate(event, rules) is .Some(reason) { return .Deny { reason: reason.clone() } }
+    help_with(event)
+}
+
+priv fn help_with(event: blood_hooks.event.Event) -> blood_hooks.event.Decision {
+    if !(event.tool_kind is .Shell) { return .Allow }
+    let .Some(command) = event.command else { return .Allow }
+    let help = blood_hooks.event.Adjustment {}
+    match blood_hooks.self_match.rewrite(command) {
+        .Unchanged => {}
+        .Rewritten { command: rewritten } => { help.command = .Some(rewritten) }
+        .Unrewritable => { help.note = .Some(blood_hooks.self_match.EXPLANATION.clone()) }
+    }
+    if blood_hooks.wait.holds_the_turn(event) {
+        help.in_background = true
+        help.note = .Some(MOVED_TO_BACKGROUND.clone())
+    }
+    if help.command is .None && help.note is .None { .Allow } else { .Adjust(help) }
 }
 
 priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {

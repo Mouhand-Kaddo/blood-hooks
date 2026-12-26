@@ -5,8 +5,8 @@ priv const LONGEST_NAME_BYTES: u64 = 100
 priv const MAX_MESSAGE_FILE_BYTES: u64 = 262144
 priv const MAX_NESTING: u8 = 4
 
-/// Denies a commit whose message credits an AI agent.
-pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decision> needs { std.sys.Fs, std.sys.Env } {
+/// Why a commit is refused when its message credits an AI agent, or `.None`.
+pub fn check(event: blood_hooks.event.Event) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if !(event.tool_kind is .Shell) { return .None }
     let .Some(command) = event.command else { return .None }
     if !command.contains("git") { return .None }
@@ -14,9 +14,7 @@ pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decisio
     if !credited && !command.contains("-F") && !command.contains("--file") { return .None }
     let message_files = commit_message_files(command, event.cwd ?? "", 0)?
     if !credited && !any_credits_an_agent(message_files) { return .None }
-    .Some(.Deny {
-        reason: "This git commit message credits an AI agent, and the user does not want that in commits. Remove the Co-Authored-By, Claude-Session or \"Generated with\" line and commit again. If the line belongs to a pull request body, run that command separately from the commit.",
-    })
+    .Some("This git commit message credits an AI agent, and the user does not want that in commits. Remove the Co-Authored-By, Claude-Session or \"Generated with\" line and commit again. If the line belongs to a pull request body, run that command separately from the commit.")
 }
 
 priv fn any_credits_an_agent(paths: [str]) -> bool needs { std.sys.Fs } {

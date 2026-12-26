@@ -2,16 +2,13 @@ namespace blood_hooks.wait
 
 priv const LONGEST_FOREGROUND_SLEEP_SECONDS: f64 = 30.0
 
-/// Denies Claude's main agent a long foreground `sleep`, because it is woken when its background tasks exit.
-pub fn check(event: blood_hooks.event.Event) -> Option<blood_hooks.event.Decision> {
-    if !(event.agent is .Claude) || event.from_subagent || !(event.tool_kind is .Shell) { return .None }
-    let .Some(command) = event.command else { return .None }
-    if !command.contains("sleep") { return .None }
-    let sleep = leading_sleep(command)?
-    if !(sleep.seconds >= LONGEST_FOREGROUND_SLEEP_SECONDS) || runs_in_background(event.tool_input) { return .None }
-    .Some(.Deny {
-        reason: "A foreground `sleep ${sleep.spelled}` holds this turn while the work it waits for may already be done. To wait for a command you started with run_in_background, end your turn: you are woken the moment it exits. To wait for a condition, use Monitor with an until-loop.",
-    })
+/// Whether the call is a long foreground `sleep` by Claude's main agent, which is woken when a background task exits.
+pub fn holds_the_turn(event: blood_hooks.event.Event) -> bool {
+    if !(event.agent is .Claude) || event.from_subagent || !(event.tool_kind is .Shell) { return false }
+    let .Some(command) = event.command else { return false }
+    if !command.contains("sleep") { return false }
+    let .Some(seconds) = leading_sleep(command) else { return false }
+    seconds >= LONGEST_FOREGROUND_SLEEP_SECONDS && !runs_in_background(event.tool_input)
 }
 
 priv fn runs_in_background(tool_input: str) -> bool {
@@ -19,9 +16,7 @@ priv fn runs_in_background(tool_input: str) -> bool {
     input.root().is_true_at("run_in_background")
 }
 
-priv struct Sleep { priv spelled: str, priv seconds: f64 }
-
-priv fn leading_sleep(command: str) -> Option<Sleep> {
+priv fn leading_sleep(command: str) -> Option<f64> {
     for pipeline in blood_hooks.shell.parse(command) {
         let tokens = pipeline.commands.get_view(0)?.tokens
         let .Some(at) = blood_hooks.shell.program_index(tokens) else { continue }
@@ -34,15 +29,10 @@ priv fn leading_sleep(command: str) -> Option<Sleep> {
     .None
 }
 
-priv fn total_sleep(durations: [str]) -> Option<Sleep> {
-    let sleep = Sleep { spelled: "", seconds: 0.0 }
-    for i in 0..durations.len() {
-        let seconds = duration_seconds(durations[i])?
-        if i > 0 { sleep.spelled.push(" ") }
-        sleep.spelled.push(durations[i])
-        sleep.seconds += seconds
-    }
-    .Some(move sleep)
+priv fn total_sleep(durations: [str]) -> Option<f64> {
+    let total = 0.0
+    for duration in durations { total += duration_seconds(duration)? }
+    .Some(total)
 }
 
 priv fn duration_seconds(duration: str) -> Option<f64> {

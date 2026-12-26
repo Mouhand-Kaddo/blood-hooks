@@ -5,7 +5,7 @@ priv fn denied_in(cwd: str, command: str) -> bool needs { std.sys.Fs, std.sys.En
         agent: .Codex, event_name: "PreToolUse", tool_name: "Bash", tool_kind: .Shell, command: .Some(command.clone()), file_paths: [],
         content: .None, cwd: .Some(cwd.clone()), session_id: .None, from_subagent: false, tool_input: "{}",
     }
-    check(event) is .Some(.Deny { .. })
+    check(event) is .Some(_)
 }
 
 test "denies commits that credit an agent" {

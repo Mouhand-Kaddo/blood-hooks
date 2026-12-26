@@ -1,18 +1,18 @@
 namespace blood_hooks.wait
 
-priv fn check_payload(agent: blood_hooks.event.Agent, text: str) -> Option<blood_hooks.event.Decision> fails { blood_hooks.json.Malformed } {
+priv fn holds(agent: blood_hooks.event.Agent, text: str) -> bool fails { blood_hooks.json.Malformed } {
     let payload = blood_hooks.json.Document.parse(text)?
-    provide { std.sys.Env.Test } { check(blood_hooks.event.normalize(.Some(agent), "PreToolUse", payload)) }
+    provide { std.sys.Env.Test } { holds_the_turn(blood_hooks.event.normalize(.Some(agent), "PreToolUse", payload)) }
 }
 
-priv fn denied(command: str) -> bool fails { blood_hooks.json.Malformed } {
+priv fn is_long_wait(command: str) -> bool fails { blood_hooks.json.Malformed } {
     let input = std.bytes.Bytes.new()
     std.json.push_str(mut input, command)
     let quoted = std.text.from_utf8_lossy(input)
-    check_payload(.Claude, "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$quoted}}")? is .Some(_)
+    holds(.Claude, "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$quoted}}")?
 }
 
-test "denies a long leading sleep" {
+test "notices a long leading sleep" {
     for command in [
         "sleep 595; cat /tmp/tasks/b1.output",
         "sleep 240 && tail -5 log",
@@ -22,11 +22,11 @@ test "denies a long leading sleep" {
         "sleep 30",
         "sleep 1e2",
     ] {
-        assert denied(command)?
+        assert is_long_wait(command)?
     }
 }
 
-test "allows short sleeps, loops and sleeps after work" {
+test "leaves alone short sleeps, loops and sleeps after work" {
     for command in [
         "sleep 5; curl -s localhost:8080/health",
         "until grep -q OK log; do sleep 10; done",
@@ -36,22 +36,13 @@ test "allows short sleeps, loops and sleeps after work" {
         "sleep",
         "sleep 29.9",
     ] {
-        assert !denied(command)?
+        assert !is_long_wait(command)?
     }
-}
-
-test "says which sleep it turned away" {
-    let decision = check_payload(.Claude, r#"{"tool_name":"Bash","tool_input":{"command":"sleep 1m 5"}}"#)?
-    let .Some(.Deny { reason }) = decision else {
-        assert false
-        return
-    }
-    assert reason.starts_with("A foreground `sleep 1m 5` holds this turn while")
 }
 
 test "leaves background runs, subagents and other agents alone" {
-    assert check_payload(.Claude, r#"{"tool_name":"Bash","tool_input":{"command":"sleep 300","run_in_background":true}}"#)? is .None
-    assert check_payload(.Claude, r#"{"tool_name":"Bash","tool_input":{"command":"sleep 300","run_in_background":"true"}}"#)? is .Some(_)
-    assert check_payload(.Claude, r#"{"tool_name":"Bash","agent_id":"a1b2","tool_input":{"command":"sleep 300"}}"#)? is .None
-    assert check_payload(.Codex, r#"{"tool_name":"shell","tool_input":{"command":"sleep 300"}}"#)? is .None
+    assert !holds(.Claude, r#"{"tool_name":"Bash","tool_input":{"command":"sleep 300","run_in_background":true}}"#)?
+    assert holds(.Claude, r#"{"tool_name":"Bash","tool_input":{"command":"sleep 300","run_in_background":"true"}}"#)?
+    assert !holds(.Claude, r#"{"tool_name":"Bash","agent_id":"a1b2","tool_input":{"command":"sleep 300"}}"#)?
+    assert !holds(.Codex, r#"{"tool_name":"shell","tool_input":{"command":"sleep 300"}}"#)?
 }

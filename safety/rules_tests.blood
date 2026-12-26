@@ -10,10 +10,9 @@ priv fn load_after(path: str, text: str, explicit: Option<str>) -> Rules needs {
 test "reads the config folder, ignoring unknown keys and defaulting missing ones" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.set("HOME", "/home/me")
-        let rules = load_after(HOME_RULES, "{\"protected_paths\":[\"a\"],\"later\":{\"x\":1},\"ask_fallback\":\"ALLOW\",\"audit_log\":null}", .None)?
+        let rules = load_after(HOME_RULES, "{\"protected_paths\":[\"a\"],\"later\":{\"x\":1},\"ask_fallback\":7,\"audit_log\":null}", .None)?
         assert rules.protected_paths == ["a"]
         assert rules.trusted_roots.is_empty() && rules.audit_log is .None && !rules.audit_log_commands
-        assert rules.ask_allows()
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
         assert Rules.load(.None)?.protected_paths.is_empty()
         assert load_after("/xdg/blood-hooks/rules.json", "{\"audit_log_commands\":true}", .None)?.audit_log_commands

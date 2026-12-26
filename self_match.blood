@@ -1,9 +1,9 @@
 namespace blood_hooks.self_match
 
 @derive(Eq, Show)
-pub enum Outcome { Unchanged, Rewritten { command: str }, Unrewritable { reason: str } }
+pub enum Outcome { Unchanged, Rewritten { command: str }, Unrewritable }
 
-priv const DENY_REASON: str = "pkill -f / pgrep -f also matches this command's own shell, because its command line contains the pattern, and this pattern could not be rewritten automatically. Use one of:\n- pgrep -x <name> / pkill -x <name> (exact process name)\n- kill \"$$(cat <pidfile>)\" with a PID you saved when starting it\n- systemctl --user stop <unit>\n- bracket one character so the pattern cannot match itself: pgrep -f '[m]anage.py test'"
+pub const EXPLANATION: str = "pkill -f / pgrep -f can also match this command's own shell, because its command line contains the pattern. If the shell was killed or a match looks wrong, that is why. To avoid it, use one of:\n- pgrep -x <name> / pkill -x <name> (exact process name)\n- kill \"$$(cat <pidfile>)\" with a PID you saved when starting it\n- systemctl --user stop <unit>\n- bracket one character so the pattern cannot match itself: pgrep -f '[m]anage.py test'"
 
 priv const MAX_NESTING: u8 = 4
 
@@ -26,7 +26,7 @@ pub fn rewrite(command: str) -> Outcome {
         return .Unchanged
     }
     let brackets = find_brackets(command) catch {
-        CannotRewrite {} => return .Unrewritable(DENY_REASON.clone()),
+        CannotRewrite {} => return .Unrewritable,
     }
     if brackets.is_empty() {
         return .Unchanged
